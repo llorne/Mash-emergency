@@ -47,8 +47,6 @@ fun AdminLoginScreen(
                 if (key == "1") {
                     scope.launch {
                         dataStoreHelper.saveRole("admin")
-                        dataStoreHelper.saveAddress("Арбат")
-
                         onAdminLogged()
                     }
                 } else {

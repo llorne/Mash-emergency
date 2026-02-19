@@ -13,6 +13,8 @@ import com.example.MashEmergency.ui.theme.MashEmergencyTheme
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        com.yandex.mapkit.MapKitFactory.setApiKey("d632b0dd-9e58-4c98-bc88-a634adb61dfd")
+        com.yandex.mapkit.MapKitFactory.initialize(this)
 
         val dataStoreHelper = DataStoreHelper(applicationContext)
 
@@ -24,6 +26,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+
+    }
+    override fun onStart() {
+        super.onStart()
+        com.yandex.mapkit.MapKitFactory.getInstance().onStart()
+    }
+
+    override fun onStop() {
+        com.yandex.mapkit.MapKitFactory.getInstance().onStop()
+        super.onStop()
     }
 }
 
