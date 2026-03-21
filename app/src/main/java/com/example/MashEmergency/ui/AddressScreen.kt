@@ -3,23 +3,23 @@ package com.example.MashEmergency
 import android.Manifest
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-
 import androidx.compose.ui.unit.dp
 import com.example.MashEmergency.data.LocationHelper
 import com.example.MashEmergency.data.YandexGeocoderClient
+import com.example.MashEmergency.ui.PickBuildingDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-
 fun AddressInputScreen(
     dataStoreHelper: DataStoreHelper,
     onAddressSaved: () -> Unit
@@ -27,7 +27,7 @@ fun AddressInputScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    // ---- СТАРАЯ ЛОГИКА (ручной ввод) ----
+    // ---- Ручной ввод ----
     val allSuggestions = listOf(
         "3-я Нововатутинская",
         "Ленинградский пр-т",
@@ -44,9 +44,14 @@ fun AddressInputScreen(
     var floor by remember { mutableStateOf("") }
     var apartment by remember { mutableStateOf("") }
 
-    val filteredSuggestions = allSuggestions.filter { it.startsWith(street, ignoreCase = true) }
+    val filteredSuggestions = allSuggestions.filter {
+        it.startsWith(street, ignoreCase = true)
+    }
 
-    // ---- НОВОЕ: геолокация + Яндекс геокодер ----
+    // ---- Выбор на карте ----
+    var showPickOnMap by remember { mutableStateOf(false) }
+
+    // ---- Геолокация + геокодер ----
     var isResolving by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
@@ -65,7 +70,6 @@ fun AddressInputScreen(
             isResolving = true
             errorText = null
 
-            // 1) координаты
             val lonLat = LocationHelper.getCurrentHighAccuracyLocation(context)
             if (lonLat == null) {
                 isResolving = false
@@ -75,7 +79,6 @@ fun AddressInputScreen(
 
             val (lon, lat) = lonLat
 
-            // 2) reverse geocoding (HTTP) — строго НЕ на главном потоке
             val resolved = withContext(Dispatchers.IO) {
                 val client = YandexGeocoderClient(apiKey = BuildConfig.YANDEX_GEOCODER_KEY)
                 client.reverseGeocodeToFormattedAddress(lon = lon, lat = lat)
@@ -92,19 +95,37 @@ fun AddressInputScreen(
         }
     }
 
+    // ---- Диалог выбора на карте ----
+    if (showPickOnMap) {
+        PickBuildingDialog(
+            geocoderKey = BuildConfig.YANDEX_GEOCODER_KEY,
+            onDismiss = { showPickOnMap = false },
+            onConfirmed = { picked ->
+                showPickOnMap = false
+
+                val resolvedAddress = picked.addressText
+
+                scope.launch {
+                    dataStoreHelper.saveAddress(resolvedAddress)
+                    onAddressSaved()
+                }
+            }
+        )
+    }
+
+    // ---- Основной экран ----
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
-        verticalArrangement = Arrangement.Center
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Text("Адрес проживания", style = MaterialTheme.typography.titleLarge)
-        Spacer(Modifier.height(16.dp))
 
-        // --- Кнопка: определить по геолокации ---
+        // --- Геолокация ---
         Button(
             onClick = {
-                // запрос разрешения, дальше всё пойдёт в callback
                 permissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
             },
             enabled = !isResolving,
@@ -114,54 +135,62 @@ fun AddressInputScreen(
         }
 
         if (errorText != null) {
-            Spacer(Modifier.height(12.dp))
-            Text(errorText!!, color = MaterialTheme.colorScheme.error)
+            Text(
+                text = errorText!!,
+                color = MaterialTheme.colorScheme.error
+            )
         }
 
-        Spacer(Modifier.height(28.dp))
+        Divider()
+
+        // --- Карта ---
+        Button(
+            onClick = { showPickOnMap = true },
+            enabled = !isResolving,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Выбрать на карте")
+        }
 
         Divider()
-        Spacer(Modifier.height(16.dp))
 
-        // --- Ручной ввод (как было) ---
+        // --- Ручной ввод ---
         Text("Или введите вручную", style = MaterialTheme.typography.titleMedium)
-        Spacer(Modifier.height(12.dp))
 
-        Column {
-            TextField(
-                value = street,
-                onValueChange = {
-                    street = it
-                    expanded = it.isNotEmpty()
-                },
-                label = { Text("Улица") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
+        TextField(
+            value = street,
+            onValueChange = {
+                street = it
+                expanded = it.isNotEmpty()
+            },
+            label = { Text("Улица") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
 
-            DropdownMenu(
-                expanded = expanded && filteredSuggestions.isNotEmpty(),
-                onDismissRequest = { expanded = false },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                filteredSuggestions.forEach { suggestion ->
-                    DropdownMenuItem(
-                        text = { Text(suggestion) },
-                        onClick = {
-                            street = suggestion
-                            expanded = false
-                            showManualDialog = true
-                        }
-                    )
-                }
+        DropdownMenu(
+            expanded = expanded && filteredSuggestions.isNotEmpty(),
+            onDismissRequest = { expanded = false }
+        ) {
+            filteredSuggestions.forEach { suggestion ->
+                DropdownMenuItem(
+                    text = { Text(suggestion) },
+                    onClick = {
+                        street = suggestion
+                        expanded = false
+                        showManualDialog = true
+                    }
+                )
             }
         }
 
-        Spacer(Modifier.height(24.dp))
-
         Button(
             onClick = {
-                if (street.isNotBlank()) showManualDialog = true
+                if (street.isNotBlank()) {
+                    showManualDialog = true
+                } else {
+                    errorText = "Введите улицу или выберите адрес другим способом."
+                }
             },
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -169,38 +198,40 @@ fun AddressInputScreen(
         }
     }
 
-    // ---- Диалог: найденный адрес (геолокация) ----
+    // ---- Диалог найденного адреса по геолокации ----
     if (showFoundDialog && foundAddress != null) {
         AlertDialog(
             onDismissRequest = { showFoundDialog = false },
             title = { Text("Найден адрес") },
             text = { Text(foundAddress!!) },
             confirmButton = {
-                Button(onClick = {
-                    scope.launch {
-                        dataStoreHelper.saveAddress(foundAddress!!)
-                        showFoundDialog = false
-                        onAddressSaved()
+                Button(
+                    onClick = {
+                        scope.launch {
+                            dataStoreHelper.saveAddress(foundAddress!!)
+                            showFoundDialog = false
+                            onAddressSaved()
+                        }
                     }
-                }) {
+                ) {
                     Text("Подтвердить")
                 }
             },
             dismissButton = {
-                Button(onClick = { showFoundDialog = false }) {
+                OutlinedButton(onClick = { showFoundDialog = false }) {
                     Text("Отмена")
                 }
             }
         )
     }
 
-    // ---- ТВОЙ старый диалог: уточнение подъезда/этаж/кв (ручной ввод) ----
+    // ---- Диалог уточнения ручного адреса ----
     if (showManualDialog) {
         AlertDialog(
             onDismissRequest = { showManualDialog = false },
             title = { Text("Уточните адрес") },
             text = {
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextField(
                         value = entrance,
                         onValueChange = { entrance = it },
@@ -208,7 +239,6 @@ fun AddressInputScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Spacer(Modifier.height(8.dp))
                     TextField(
                         value = floor,
                         onValueChange = { floor = it },
@@ -216,7 +246,6 @@ fun AddressInputScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Spacer(Modifier.height(8.dp))
                     TextField(
                         value = apartment,
                         onValueChange = { apartment = it },
@@ -227,24 +256,30 @@ fun AddressInputScreen(
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    showManualDialog = false
-                    scope.launch {
-                        val fullAddress =
-                            "$street, подъезд $entrance, этаж $floor, кв. $apartment"
-                        dataStoreHelper.saveAddress(fullAddress)
-                        onAddressSaved()
+                Button(
+                    onClick = {
+                        showManualDialog = false
+                        scope.launch {
+                            val fullAddress = buildString {
+                                append(street.trim())
+                                if (entrance.isNotBlank()) append(", подъезд ${entrance.trim()}")
+                                if (floor.isNotBlank()) append(", этаж ${floor.trim()}")
+                                if (apartment.isNotBlank()) append(", кв. ${apartment.trim()}")
+                            }
+
+                            dataStoreHelper.saveAddress(fullAddress)
+                            onAddressSaved()
+                        }
                     }
-                }) { Text("Сохранить") }
+                ) {
+                    Text("Сохранить")
+                }
             },
             dismissButton = {
-                Button(onClick = { showManualDialog = false }) {
+                OutlinedButton(onClick = { showManualDialog = false }) {
                     Text("Отмена")
                 }
             }
         )
     }
-
 }
-
-

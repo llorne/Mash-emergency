@@ -181,6 +181,26 @@ fun PickBuildingDialog(
                         Text("Отмена")
                     }
                 }
+                Column(
+                    modifier = Modifier.align(Alignment.TopEnd).padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(onClick = {
+                        mapView?.mapWindow?.map?.move(
+                            mapView!!.mapWindow.map.cameraPosition.run {
+                                CameraPosition(target, zoom + 1f, azimuth, tilt)
+                            }
+                        )
+                    }) { Text("+") }
+
+                    Button(onClick = {
+                        mapView?.mapWindow?.map?.move(
+                            mapView!!.mapWindow.map.cameraPosition.run {
+                                CameraPosition(target, zoom - 1f, azimuth, tilt)
+                            }
+                        )
+                    }) { Text("-") }
+                }
             }
         }
     }

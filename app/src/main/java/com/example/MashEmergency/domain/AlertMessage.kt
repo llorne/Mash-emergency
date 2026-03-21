@@ -7,5 +7,8 @@ data class AlertMessage(
     val text: String,
     val address: String,
     val senderDeviceId: String,
-    val status: String = "ACTIVE" // ACTIVE / CONFIRMED / CLOSED
+    val status: String = "ACTIVE", // ACTIVE / CONFIRMED / CLOSED
+    val hopCount: Int = 0,
+    val ttlSeconds: Long = 3600,
+    val createdAtUtc: Long = System.currentTimeMillis()
 )

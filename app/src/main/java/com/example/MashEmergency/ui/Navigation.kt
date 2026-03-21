@@ -18,6 +18,7 @@ fun AppNavHost(
 
         composable("role") {
             RoleScreen(
+                dataStoreHelper = dataStoreHelper,
                 onUser = {
                     navController.navigate("address") {
                         popUpTo("role") { inclusive = true }
