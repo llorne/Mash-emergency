@@ -1,10 +1,11 @@
 package com.example.MashEmergency
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
-
+import kotlinx.coroutines.flow.first
 
 @Composable
 fun AppNavHost(
@@ -13,8 +14,24 @@ fun AppNavHost(
 ) {
     NavHost(
         navController = navController,
-        startDestination = "role"
+        startDestination = "bootstrap"
     ) {
+
+        composable("bootstrap") {
+            LaunchedEffect(Unit) {
+                val savedAddress = dataStoreHelper.getAddress().first()
+
+                val target = if (savedAddress.isNotBlank()) {
+                    "main"
+                } else {
+                    "role"
+                }
+
+                navController.navigate(target) {
+                    popUpTo("bootstrap") { inclusive = true }
+                }
+            }
+        }
 
         composable("role") {
             RoleScreen(
@@ -56,5 +73,4 @@ fun AppNavHost(
             MainScreen(dataStoreHelper = dataStoreHelper)
         }
     }
-
 }
