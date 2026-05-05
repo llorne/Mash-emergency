@@ -27,7 +27,9 @@ data class P2pUiState(
     val connected: Boolean = false,
     val isGroupOwner: Boolean = false,
     val groupOwnerAddress: InetAddress? = null,
-    val status: String = "Idle"
+    val status: String = "Idle",
+    val discovering: Boolean = false,
+    val connecting: Boolean = false
 )
 
 class WiFiDirectController(private val context: Context) {
@@ -47,6 +49,7 @@ class WiFiDirectController(private val context: Context) {
         }
         _state.value = _state.value.copy(
             peers = list,
+            discovering = false,
             status = if (list.isEmpty()) "Устройства не найдены" else "Найдено устройств: ${list.size}"
         )
     }
@@ -55,6 +58,7 @@ class WiFiDirectController(private val context: Context) {
         if (info.groupFormed) {
             _state.value = _state.value.copy(
                 connected = true,
+                connecting = false,
                 isGroupOwner = info.isGroupOwner,
                 groupOwnerAddress = info.groupOwnerAddress,
                 status = "Connected. GO=${info.isGroupOwner}, GO_IP=${info.groupOwnerAddress?.hostAddress}"
@@ -62,6 +66,7 @@ class WiFiDirectController(private val context: Context) {
         } else {
             _state.value = _state.value.copy(
                 connected = false,
+                connecting = false,
                 isGroupOwner = false,
                 groupOwnerAddress = null,
                 status = "Disconnected"
@@ -92,6 +97,7 @@ class WiFiDirectController(private val context: Context) {
                     } else {
                         _state.value = _state.value.copy(
                             connected = false,
+                            connecting = false,
                             isGroupOwner = false,
                             groupOwnerAddress = null,
                             status = "Disconnected"
@@ -117,41 +123,66 @@ class WiFiDirectController(private val context: Context) {
 
     @RequiresPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
     fun discover() {
-        _state.value = _state.value.copy(status = "Поиск устройств...")
+        val current = _state.value
+        if (!current.enabled) {
+            _state.value = current.copy(status = "Wi-Fi Direct выключен")
+            return
+        }
+        if (current.discovering) return
+
+        _state.value = current.copy(
+            discovering = true,
+            status = "Поиск устройств..."
+        )
+
         manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
-                _state.value = _state.value.copy(status = "Поиск запущен")
+                _state.value = _state.value.copy(
+                    discovering = true,
+                    status = "Поиск запущен"
+                )
             }
 
             override fun onFailure(reason: Int) {
-                _state.value = _state.value.copy(status = "Ошибка поиска: $reason")
+                _state.value = _state.value.copy(
+                    discovering = false,
+                    status = "Ошибка поиска: $reason"
+                )
             }
         })
     }
 
-    /**
-     * GO выбирается системой автоматически.
-     * preferGo убран специально, чтобы UI был проще и ближе к “реальной” логике.
-     */
     @RequiresPermission(allOf = [
         android.Manifest.permission.ACCESS_FINE_LOCATION,
         android.Manifest.permission.NEARBY_WIFI_DEVICES
     ])
     fun connect(deviceAddress: String) {
+        val current = _state.value
+        if (current.connected || current.connecting) return
+
         val config = WifiP2pConfig().apply {
             this.deviceAddress = deviceAddress
             wps.setup = WpsInfo.PBC
-            // groupOwnerIntent не задаём — пусть система выберет автоматически
         }
 
-        _state.value = _state.value.copy(status = "Подключение...")
+        _state.value = current.copy(
+            connecting = true,
+            status = "Подключение..."
+        )
+
         manager.connect(channel, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
-                _state.value = _state.value.copy(status = "Запрос на подключение отправлен")
+                _state.value = _state.value.copy(
+                    connecting = true,
+                    status = "Запрос на подключение отправлен"
+                )
             }
 
             override fun onFailure(reason: Int) {
-                _state.value = _state.value.copy(status = "Ошибка подключения: $reason")
+                _state.value = _state.value.copy(
+                    connecting = false,
+                    status = "Ошибка подключения: $reason"
+                )
             }
         })
     }
@@ -165,6 +196,8 @@ class WiFiDirectController(private val context: Context) {
             override fun onSuccess() {
                 _state.value = _state.value.copy(
                     connected = false,
+                    connecting = false,
+                    discovering = false,
                     isGroupOwner = false,
                     groupOwnerAddress = null,
                     status = "Группа удалена"
@@ -172,7 +205,9 @@ class WiFiDirectController(private val context: Context) {
             }
 
             override fun onFailure(reason: Int) {
-                _state.value = _state.value.copy(status = "Ошибка removeGroup: $reason")
+                _state.value = _state.value.copy(
+                    status = "Ошибка removeGroup: $reason"
+                )
             }
         })
     }

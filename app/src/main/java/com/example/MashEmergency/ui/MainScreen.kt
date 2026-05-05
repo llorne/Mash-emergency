@@ -15,9 +15,9 @@ import androidx.compose.ui.unit.dp
 import com.example.MashEmergency.data.AlertApiClient
 import com.example.MashEmergency.data.AlertStore
 import com.example.MashEmergency.domain.AlertMessage
+import com.example.MashEmergency.p2p.P2pEngine
 import com.example.MashEmergency.p2p.P2pSession
 import com.example.MashEmergency.p2p.WiFiDirectController
-import com.example.MashEmergency.p2p.WiFiDirectTcpBridge
 import com.example.MashEmergency.ui.PickBuildingDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -41,7 +41,7 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
     val scope = rememberCoroutineScope()
 
     // --- Stores ---
-    val storeA = remember { AlertStore() } // реальное хранилище этого устройства
+    val storeA = remember { AlertStore() }
     val storeB = remember { AlertStore() } // только для loopback-теста
 
     // --- UI state ---
@@ -53,10 +53,10 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
     var showPickDialog by remember { mutableStateOf(false) }
     var isLoopbackSyncing by remember { mutableStateOf(false) }
 
-    // Чтобы не показывать одну и ту же тревогу повторно
+    // Чтобы не показывать одну и ту же тревогу дважды
     var lastShownAlertId by remember { mutableStateOf<String?>(null) }
 
-    // Диалог входящей тревоги + звук
+    // Диалог и звук
     var activeAlert by remember { mutableStateOf<AlertMessage?>(null) }
     var alarmPlayer by remember { mutableStateOf<android.media.MediaPlayer?>(null) }
 
@@ -97,85 +97,57 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         }
     }
 
-    // --- Загружаем DataStore ---
+    // --- DataStore ---
     LaunchedEffect(Unit) {
         address = dataStoreHelper.getAddress().first()
         role = dataStoreHelper.getRole.first()
     }
 
-    // --- Сервер (гибридный этап: initial seed через интернет) ---
-    // Телефон: IP ПК в локальной сети (замени при необходимости)
-    val baseUrl = "http://192.168.31.33:8080"
+    // --- Серверный seed ---
+    val baseUrl = "http://192.168.1.228:8080"
     val api = remember { AlertApiClient(baseUrl) }
 
-    // polling-курсор
     var lastAfter by remember { mutableStateOf(0L) }
     var warmedUp by remember { mutableStateOf(false) }
 
-    // --- Polling с сервера (seed/gateway) ---
-    LaunchedEffect(baseUrl, address) {
-        while (true) {
-            try {
-                val beforeCount = storeA.all().size
-                val newAlerts = withContext(Dispatchers.IO) { api.fetchAlerts(lastAfter) }
-
-                if (newAlerts.isNotEmpty()) {
-                    val myAddr = address.trim()
-
-                    // Временная адресная фильтрация (как у тебя было)
-                    val filtered = if (myAddr.isBlank()) {
-                        newAlerts
-                    } else {
-                        newAlerts.filter { it.address.contains(myAddr, ignoreCase = true) }
-                    }
-
-                    if (filtered.isNotEmpty()) {
-                        filtered.forEach { storeA.upsert(it) }
-
-                        // Двигаем курсор по всему набору, а не только filtered
-                        lastAfter = maxOf(lastAfter, newAlerts.maxOf { it.timestampUtc })
-
-                        if (warmedUp) {
-                            val afterCount = storeA.all().size
-                            if (afterCount > beforeCount) {
-                                notifyIfNewAlertAppeared("сервер")
-                            }
-                        } else {
-                            // Первый проход — не сигналим старыми тревогами
-                            warmedUp = true
-                            // Но зафиксируем последний показанный, чтобы не всплыло позже
-                            storeA.all().maxByOrNull { it.timestampUtc }?.let {
-                                lastShownAlertId = it.messageId
-                            }
-                            status = "Синхронизировано с сервером. Жду новые тревоги…"
-                        }
-                    } else {
-                        // Даже если по адресу не подошло — курсор всё равно двигаем
-                        lastAfter = maxOf(lastAfter, newAlerts.maxOf { it.timestampUtc })
-                        if (!warmedUp) warmedUp = true
-                    }
-                }
-            } catch (_: Exception) {
-                // Сервер может быть недоступен — офлайн P2P всё равно должен работать
-            }
-
-            delay(5000)
-        }
-    }
-
-    // --- Wi-Fi Direct ---
+    // --- Wi-Fi Direct controller ---
     val p2pController = remember { WiFiDirectController(context) }
     val p2pState by p2pController.state.collectAsState()
 
-    DisposableEffect(Unit) {
-        p2pController.register()
-        onDispose { p2pController.unregister() }
+    // --- Новый P2P engine ---
+    val p2pEngine = remember {
+        P2pEngine(
+            context = context,
+            deviceId = "device-${Build.MODEL}",
+            store = storeA,
+            controller = p2pController,
+            onStatusChanged = { newStatus -> status = newStatus },
+            onNewAlertReceived = { alert ->
+                if (alert.messageId != lastShownAlertId) {
+                    lastShownAlertId = alert.messageId
+                    activeAlert = alert
+                    startAlarm()
+                    status = "Получена тревога (Wi-Fi Direct): ${alert.messageId.take(8)}"
+                }
+            }
+        )
     }
 
-    // Разрешения для Wi-Fi Direct
+    DisposableEffect(Unit) {
+        p2pController.register()
+        p2pEngine.start()
+
+        onDispose {
+            p2pEngine.stop()
+            p2pController.unregister()
+            stopAlarm()
+        }
+    }
+
+    // Разрешения Wi-Fi Direct
     val p2pPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { /* пользователь сам нажмёт Поиск */ }
+    ) { }
 
     fun requestP2pPerms() {
         val perms = buildList {
@@ -185,144 +157,59 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         p2pPermLauncher.launch(perms)
     }
 
-    // Авто-синк по Wi-Fi Direct:
-    // GO слушает, клиент синкается.
-    var goServerRunning by remember { mutableStateOf(false) }
-    var clientSyncRunning by remember { mutableStateOf(false) }
-    var lastP2pSyncAt by remember { mutableStateOf(0L) }
+    // --- Polling с сервера (gateway/seed) ---
+    LaunchedEffect(baseUrl, address) {
+        while (true) {
+            try {
+                val beforeCount = storeA.all().size
+                val newAlerts = withContext(Dispatchers.IO) { api.fetchAlerts(lastAfter) }
 
-    // Если соединение оборвалось — сбрасываем флаги
-    LaunchedEffect(p2pState.connected) {
-        if (!p2pState.connected) {
-            goServerRunning = false
-            clientSyncRunning = false
-        }
-    }
+                if (newAlerts.isNotEmpty()) {
+                    val myAddr = address.trim()
 
-    // GO: автоматически поднимает сервер при подключении
-    LaunchedEffect(p2pState.connected, p2pState.isGroupOwner) {
-        if (p2pState.connected && p2pState.isGroupOwner && !goServerRunning) {
-            val now = System.currentTimeMillis()
-            if (now - lastP2pSyncAt < 1200) return@LaunchedEffect
-            lastP2pSyncAt = now
-
-            goServerRunning = true
-            scope.launch {
-                status = "Wi-Fi Direct: GO ждёт клиента..."
-                try {
-                    val beforeCount = storeA.all().size
-
-                    val session = P2pSession(
-                        deviceId = "device-${Build.MODEL}",
-                        store = storeA
-                    )
-                    WiFiDirectTcpBridge.syncAsGo(session)
-
-                    val afterCount = storeA.all().size
-                    if (afterCount > beforeCount) {
-                        notifyIfNewAlertAppeared("Wi-Fi Direct")
+                    val filtered = if (myAddr.isBlank()) {
+                        newAlerts
                     } else {
-                        status = "Wi-Fi Direct: GO sync OK (новых тревог нет)"
+                        newAlerts.filter { it.address.contains(myAddr, ignoreCase = true) }
                     }
-                } catch (e: Exception) {
-                    status = "Wi-Fi Direct GO error: ${e.javaClass.simpleName}: ${e.message}"
-                } finally {
-                    goServerRunning = false
-                }
-            }
-        }
-    }
 
-    // Клиент: автоматически синкается к GO при подключении
-    LaunchedEffect(
-        p2pState.connected,
-        p2pState.isGroupOwner,
-        p2pState.groupOwnerAddress?.hostAddress
-    ) {
-        val goIp = p2pState.groupOwnerAddress
-        if (p2pState.connected && !p2pState.isGroupOwner && goIp != null && !clientSyncRunning) {
-            val now = System.currentTimeMillis()
-            if (now - lastP2pSyncAt < 1200) return@LaunchedEffect
-            lastP2pSyncAt = now
+                    if (filtered.isNotEmpty()) {
+                        filtered.forEach { storeA.upsert(it) }
+                        lastAfter = maxOf(lastAfter, newAlerts.maxOf { it.timestampUtc })
 
-            clientSyncRunning = true
-            scope.launch {
-                status = "Wi-Fi Direct: клиент синхронизируется..."
-                try {
-                    val beforeCount = storeA.all().size
+                        if (warmedUp) {
+                            val afterCount = storeA.all().size
+                            if (afterCount > beforeCount) {
+                                notifyIfNewAlertAppeared("сервер")
 
-                    val session = P2pSession(
-                        deviceId = "device-${Build.MODEL}",
-                        store = storeA
-                    )
-                    WiFiDirectTcpBridge.syncAsClient(goIp, session)
-
-                    val afterCount = storeA.all().size
-                    if (afterCount > beforeCount) {
-                        notifyIfNewAlertAppeared("Wi-Fi Direct")
+                                // КЛЮЧЕВАЯ СТРОКА:
+                                // как только seed получил новую тревогу — запускаем burst-режим P2P
+                                p2pEngine.onSeedAlertAdded()
+                            }
+                        } else {
+                            warmedUp = true
+                            storeA.all().maxByOrNull { it.timestampUtc }?.let {
+                                lastShownAlertId = it.messageId
+                            }
+                            status = "Синхронизировано с сервером. Жду новые тревоги…"
+                        }
                     } else {
-                        status = "Wi-Fi Direct: клиент sync OK (новых тревог нет)"
+                        lastAfter = maxOf(lastAfter, newAlerts.maxOf { it.timestampUtc })
+                        if (!warmedUp) warmedUp = true
                     }
-                } catch (e: Exception) {
-                    status = "Wi-Fi Direct client error: ${e.javaClass.simpleName}: ${e.message}"
-                } finally {
-                    clientSyncRunning = false
                 }
+            } catch (_: Exception) {
+                // Нет сервера/интернета — офлайн часть всё равно должна жить
             }
+
+            delay(5000)
         }
     }
 
-    // Периодический авто-sync, пока соединение активно
-    // Это решает проблему "доходит только после переподключения"
-    LaunchedEffect(p2pState.connected, p2pState.isGroupOwner, p2pState.groupOwnerAddress?.hostAddress) {
-        while (p2pState.connected) {
-            delay(8000) // каждые 8 секунд можно подкрутить
-
-            if (p2pState.isGroupOwner) {
-                if (goServerRunning) continue
-                goServerRunning = true
-                scope.launch {
-                    try {
-                        val beforeCount = storeA.all().size
-                        val session = P2pSession("device-${Build.MODEL}", storeA)
-                        WiFiDirectTcpBridge.syncAsGo(session)
-                        val afterCount = storeA.all().size
-                        if (afterCount > beforeCount) {
-                            notifyIfNewAlertAppeared("Wi-Fi Direct")
-                        }
-                    } catch (_: Exception) {
-                        // нормально, если в этот момент клиент не подключился
-                    } finally {
-                        goServerRunning = false
-                    }
-                }
-            } else {
-                val goIp = p2pState.groupOwnerAddress ?: continue
-                if (clientSyncRunning) continue
-                clientSyncRunning = true
-                scope.launch {
-                    try {
-                        val beforeCount = storeA.all().size
-                        val session = P2pSession("device-${Build.MODEL}", storeA)
-                        WiFiDirectTcpBridge.syncAsClient(goIp, session)
-                        val afterCount = storeA.all().size
-                        if (afterCount > beforeCount) {
-                            notifyIfNewAlertAppeared("Wi-Fi Direct")
-                        }
-                    } catch (_: Exception) {
-                        // может не успеть/разрыв связи — это ок для оппортунистической сети
-                    } finally {
-                        clientSyncRunning = false
-                    }
-                }
-            }
-        }
-    }
-
-    // --- Диалог входящей тревоги ---
+    // --- Входящая тревога ---
     activeAlert?.let { alert ->
         AlertDialog(
-            onDismissRequest = { /* не закрываем тапом вне */ },
+            onDismissRequest = { },
             title = { Text("Получена тревога") },
             text = { Text("${alert.text}\n\n${alert.address}") },
             confirmButton = {
@@ -339,7 +226,7 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         )
     }
 
-    // --- Админ: выбор здания на карте + отправка на сервер ---
+    // --- Админ: выбор здания и отправка на сервер ---
     if (showPickDialog) {
         PickBuildingDialog(
             geocoderKey = BuildConfig.YANDEX_GEOCODER_KEY,
@@ -361,8 +248,11 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                 scope.launch {
                     val published = withContext(Dispatchers.IO) { api.publishAlert(alertLocal) }
                     if (published != null) {
-                        storeA.upsert(published) // gateway хранит у себя
+                        storeA.upsert(published)
                         status = "Тревога отправлена: ${published.messageId.take(8)}"
+
+                        // Seed уже локально получил тревогу — можно сразу стартовать burst
+                        p2pEngine.onSeedAlertAdded()
                     } else {
                         status = "Ошибка отправки тревоги на сервер"
                     }
@@ -386,7 +276,6 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
 
         Divider()
 
-        // --- Админские кнопки ---
         if (isAdmin) {
             Button(
                 onClick = { showPickDialog = true },
@@ -413,13 +302,13 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
             Divider()
         }
 
-        // --- Wi-Fi Direct (минимально, но пока оставим для теста) ---
+        // Минимальный Wi-Fi Direct UI
         Card(Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier.padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("Wi-Fi Direct (без интернета)", style = MaterialTheme.typography.titleMedium)
+                Text("Wi-Fi Direct", style = MaterialTheme.typography.titleMedium)
                 Text(p2pState.status)
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -456,22 +345,10 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                         }
                     }
                 }
-
-                if (p2pState.connected) {
-                    Text(
-                        if (p2pState.isGroupOwner) {
-                            if (goServerRunning) "Режим: GO (ожидание клиента)"
-                            else "Режим: GO"
-                        } else {
-                            if (clientSyncRunning) "Режим: Клиент (синхронизация)"
-                            else "Режим: Клиент"
-                        }
-                    )
-                }
             }
         }
 
-        // --- Loopback (для отладки протокола) ---
+        // Loopback оставим как отладку протокола
         OutlinedButton(
             onClick = {
                 scope.launch {
@@ -502,20 +379,15 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         Text("StoreB: ${storeB.all().size} тревог (только loopback)")
         Text(status)
     }
-
-    DisposableEffect(Unit) {
-        onDispose { stopAlarm() }
-    }
 }
 
 /**
- * Симуляция соединения двух устройств через loopback (для теста протокола).
+ * Симуляция соединения двух устройств через loopback.
  */
 private suspend fun loopbackSyncTcpSafe(
     serverSession: P2pSession,
     clientSession: P2pSession
 ) = coroutineScope {
-
     val serverSocket = withContext(Dispatchers.IO) {
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
     }

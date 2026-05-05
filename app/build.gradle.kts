@@ -7,15 +7,14 @@ val localProps = Properties().apply {
     }
 }
 
-val yandexGeocoderKey: String = localProps.getProperty("YANDEX_GEOCODER_KEY") ?: ""
-
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
 }
 
-
+val yandexMapkitKey = (project.findProperty("YANDEX_MAPKIT_KEY") as String? ?: "d632b0dd-9e58-4c98-bc88-a634adb61dfd").trim()
+val yandexGeocoderKey = (project.findProperty("YANDEX_GEOCODER_KEY") as String? ?: "e5a26a87-3a8e-4606-9daf-d8dbe1618366").trim()
 android {
     namespace = "com.example.MashEmergency"
     compileSdk = 36
@@ -29,6 +28,7 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "YANDEX_GEOCODER_KEY", "\"$yandexGeocoderKey\"")
+        buildConfigField("String", "YANDEX_MAPKIT_KEY", "\"$yandexMapkitKey\"")
 
     }
 

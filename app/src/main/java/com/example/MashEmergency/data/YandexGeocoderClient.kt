@@ -11,13 +11,14 @@ class YandexGeocoderClient(
     fun reverseGeocodeToFormattedAddress(lon: Double, lat: Double): String? {
         val url = "https://geocode-maps.yandex.ru/v1/?" +
                 "apikey=$apiKey" +
-                "&geocode=$lon,$lat" +       // lon,lat
-                "&kind=house" +              // просим адрес уровня дома
+                "&geocode=$lon,$lat" +   // lon,lat
+                "&kind=house" +
                 "&format=json" +
                 "&lang=ru_RU" +
                 "&results=1"
 
         val req = Request.Builder().url(url).get().build()
+
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
             val body = resp.body?.string() ?: return null
