@@ -104,7 +104,15 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
     }
 
     // --- Серверный seed ---
-    val baseUrl = "http://192.168.1.228:8080"
+    val isEmulator = Build.FINGERPRINT.contains("generic", ignoreCase = true) ||
+            Build.MODEL.contains("Emulator", ignoreCase = true) ||
+            Build.MODEL.contains("Android SDK built for x86", ignoreCase = true)
+
+    val baseUrl = if (isEmulator) {
+        "http://10.0.2.2:8080"
+    } else {
+        "http://192.168.31.33:8080"
+    }
     val api = remember { AlertApiClient(baseUrl) }
 
     var lastAfter by remember { mutableStateOf(0L) }
@@ -246,15 +254,17 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
 
                 status = "Отправка тревоги на сервер..."
                 scope.launch {
-                    val published = withContext(Dispatchers.IO) { api.publishAlert(alertLocal) }
-                    if (published != null) {
-                        storeA.upsert(published)
-                        status = "Тревога отправлена: ${published.messageId.take(8)}"
-
-                        // Seed уже локально получил тревогу — можно сразу стартовать burst
-                        p2pEngine.onSeedAlertAdded()
-                    } else {
-                        status = "Ошибка отправки тревоги на сервер"
+                    try {
+                        val published = withContext(Dispatchers.IO) { api.publishAlert(alertLocal) }
+                        if (published != null) {
+                            storeA.upsert(published)
+                            status = "Тревога отправлена: ${published.messageId.take(8)}"
+                            p2pEngine.onSeedAlertAdded()
+                        } else {
+                            status = "Ошибка отправки тревоги на сервер"
+                        }
+                    } catch (e: Exception) {
+                        status = "Сервер недоступен: ${e.javaClass.simpleName}"
                     }
                 }
             }
