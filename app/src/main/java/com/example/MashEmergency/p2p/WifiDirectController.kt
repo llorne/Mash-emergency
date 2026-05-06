@@ -7,6 +7,7 @@ import android.content.IntentFilter
 import android.net.NetworkInfo
 import android.net.wifi.WpsInfo
 import android.net.wifi.p2p.WifiP2pConfig
+import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pDeviceList
 import android.net.wifi.p2p.WifiP2pManager
 import android.net.wifi.p2p.WifiP2pManager.ConnectionInfoListener
@@ -15,6 +16,7 @@ import androidx.annotation.RequiresPermission
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.net.InetAddress
+import java.util.Locale
 
 data class PeerUi(
     val name: String,
@@ -41,16 +43,23 @@ class WiFiDirectController(private val context: Context) {
     val state: StateFlow<P2pUiState> = _state
 
     private val peerListListener = PeerListListener { peers: WifiP2pDeviceList ->
-        val list = peers.deviceList.map {
+        val filteredDevices = peers.deviceList.filter { shouldUseAsPeer(it) }
+
+        val list = filteredDevices.map {
             PeerUi(
                 name = it.deviceName ?: "Unknown",
                 address = it.deviceAddress
             )
         }
+
         _state.value = _state.value.copy(
             peers = list,
             discovering = false,
-            status = if (list.isEmpty()) "Устройства не найдены" else "Найдено устройств: ${list.size}"
+            status = if (list.isEmpty()) {
+                "Подходящие устройства не найдены"
+            } else {
+                "Найдено подходящих устройств: ${list.size}"
+            }
         )
     }
 
@@ -160,14 +169,16 @@ class WiFiDirectController(private val context: Context) {
         val current = _state.value
         if (current.connected || current.connecting) return
 
+        val peer = current.peers.firstOrNull { it.address == deviceAddress } ?: return
+
         val config = WifiP2pConfig().apply {
-            this.deviceAddress = deviceAddress
+            this.deviceAddress = peer.address
             wps.setup = WpsInfo.PBC
         }
 
         _state.value = current.copy(
             connecting = true,
-            status = "Подключение..."
+            status = "Подключение к ${peer.name}..."
         )
 
         manager.connect(channel, config, object : WifiP2pManager.ActionListener {
@@ -210,5 +221,29 @@ class WiFiDirectController(private val context: Context) {
                 )
             }
         })
+    }
+
+    private fun shouldUseAsPeer(device: WifiP2pDevice): Boolean {
+        val name = (device.deviceName ?: "").lowercase(Locale.ROOT)
+        val type = (device.primaryDeviceType ?: "").lowercase(Locale.ROOT)
+
+        val looksLikeTvByName =
+            "tv" in name ||
+                    "android tv" in name ||
+                    "smart tv" in name ||
+                    "bravia" in name ||
+                    "samsung" in name ||
+                    "lg" in name ||
+                    "philips" in name ||
+                    "mi tv" in name ||
+                    "hisense" in name ||
+                    "tcl" in name
+
+        val looksLikeTvByType =
+            "television" in type ||
+                    "display" in type ||
+                    "media renderer" in type
+
+        return !(looksLikeTvByName || looksLikeTvByType)
     }
 }
