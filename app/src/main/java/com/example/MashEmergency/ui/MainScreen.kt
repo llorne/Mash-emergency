@@ -40,11 +40,11 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    // --- Stores ---
-    val storeA = remember { AlertStore() }
-    val storeB = remember { AlertStore() } // только для loopback-теста
+    // storeA теперь постоянный
+    val storeA = remember { AlertStore(context, "alerts_main.db") }
+    // storeB оставляем in-memory только для loopback-теста
+    val storeB = remember { AlertStore() }
 
-    // --- UI state ---
     var address by remember { mutableStateOf("") }
     var role by remember { mutableStateOf("user") }
     val isAdmin = role == "admin"
@@ -53,10 +53,8 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
     var showPickDialog by remember { mutableStateOf(false) }
     var isLoopbackSyncing by remember { mutableStateOf(false) }
 
-    // Чтобы не показывать одну и ту же тревогу дважды
     var lastShownAlertId by remember { mutableStateOf<String?>(null) }
 
-    // Диалог и звук
     var activeAlert by remember { mutableStateOf<AlertMessage?>(null) }
     var alarmPlayer by remember { mutableStateOf<android.media.MediaPlayer?>(null) }
 
@@ -97,13 +95,6 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         }
     }
 
-    // --- DataStore ---
-    LaunchedEffect(Unit) {
-        address = dataStoreHelper.getAddress().first()
-        role = dataStoreHelper.getRole.first()
-    }
-
-    // --- Серверный seed ---
     val isEmulator = Build.FINGERPRINT.contains("generic", ignoreCase = true) ||
             Build.MODEL.contains("Emulator", ignoreCase = true) ||
             Build.MODEL.contains("Android SDK built for x86", ignoreCase = true)
@@ -111,18 +102,17 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
     val baseUrl = if (isEmulator) {
         "http://10.0.2.2:8080"
     } else {
-        "http://192.168.31.33:8080"
+        "http://192.168.1.228:8080"
     }
+
     val api = remember { AlertApiClient(baseUrl) }
 
     var lastAfter by remember { mutableStateOf(0L) }
     var warmedUp by remember { mutableStateOf(false) }
 
-    // --- Wi-Fi Direct controller ---
     val p2pController = remember { WiFiDirectController(context) }
     val p2pState by p2pController.state.collectAsState()
 
-    // --- Новый P2P engine ---
     val p2pEngine = remember {
         P2pEngine(
             context = context,
@@ -152,7 +142,6 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         }
     }
 
-    // Разрешения Wi-Fi Direct
     val p2pPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { }
@@ -165,56 +154,46 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         p2pPermLauncher.launch(perms)
     }
 
-    // --- Polling с сервера (gateway/seed) ---
+    LaunchedEffect(Unit) {
+        storeA.loadFromDisk()
+
+        address = dataStoreHelper.getAddress().first()
+        role = dataStoreHelper.getRole.first()
+
+        // чтобы старые сохранённые тревоги не всплывали как новые сразу при запуске
+        storeA.all().maxByOrNull { it.timestampUtc }?.let {
+            lastShownAlertId = it.messageId
+        }
+    }
+
     LaunchedEffect(baseUrl, address) {
+        warmedUp = true
+
         while (true) {
             try {
                 val beforeCount = storeA.all().size
                 val newAlerts = withContext(Dispatchers.IO) { api.fetchAlerts(lastAfter) }
 
                 if (newAlerts.isNotEmpty()) {
-                    val myAddr = address.trim()
+                    val filtered = newAlerts
 
-                    val filtered = if (myAddr.isBlank()) {
-                        newAlerts
-                    } else {
-                        newAlerts.filter { it.address.contains(myAddr, ignoreCase = true) }
-                    }
+                    filtered.forEach { storeA.upsert(it) }
+                    lastAfter = maxOf(lastAfter, newAlerts.maxOf { it.timestampUtc })
 
-                    if (filtered.isNotEmpty()) {
-                        filtered.forEach { storeA.upsert(it) }
-                        lastAfter = maxOf(lastAfter, newAlerts.maxOf { it.timestampUtc })
-
-                        if (warmedUp) {
-                            val afterCount = storeA.all().size
-                            if (afterCount > beforeCount) {
-                                notifyIfNewAlertAppeared("сервер")
-
-                                // КЛЮЧЕВАЯ СТРОКА:
-                                // как только seed получил новую тревогу — запускаем burst-режим P2P
-                                p2pEngine.onSeedAlertAdded()
-                            }
-                        } else {
-                            warmedUp = true
-                            storeA.all().maxByOrNull { it.timestampUtc }?.let {
-                                lastShownAlertId = it.messageId
-                            }
-                            status = "Синхронизировано с сервером. Жду новые тревоги…"
-                        }
-                    } else {
-                        lastAfter = maxOf(lastAfter, newAlerts.maxOf { it.timestampUtc })
-                        if (!warmedUp) warmedUp = true
+                    val afterCount = storeA.all().size
+                    if (afterCount > beforeCount) {
+                        notifyIfNewAlertAppeared("сервер")
+                        p2pEngine.onSeedAlertAdded()
                     }
                 }
-            } catch (_: Exception) {
-                // Нет сервера/интернета — офлайн часть всё равно должна жить
+            } catch (e: Exception) {
+                status = "fetch error: ${e.javaClass.simpleName}: ${e.message}"
             }
 
             delay(5000)
         }
     }
 
-    // --- Входящая тревога ---
     activeAlert?.let { alert ->
         AlertDialog(
             onDismissRequest = { },
@@ -234,7 +213,6 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         )
     }
 
-    // --- Админ: выбор здания и отправка на сервер ---
     if (showPickDialog) {
         PickBuildingDialog(
             geocoderKey = BuildConfig.YANDEX_GEOCODER_KEY,
@@ -271,7 +249,6 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         )
     }
 
-    // --- UI ---
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -312,7 +289,6 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
             Divider()
         }
 
-        // Минимальный Wi-Fi Direct UI
         Card(Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier.padding(12.dp),
@@ -358,7 +334,6 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
             }
         }
 
-        // Loopback оставим как отладку протокола
         OutlinedButton(
             onClick = {
                 scope.launch {
@@ -385,15 +360,10 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
 
         Divider()
 
-        Text("StoreA: ${storeA.all().size} тревог")
-        Text("StoreB: ${storeB.all().size} тревог (только loopback)")
-        Text(status)
+        Text("Status: $status")
     }
 }
 
-/**
- * Симуляция соединения двух устройств через loopback.
- */
 private suspend fun loopbackSyncTcpSafe(
     serverSession: P2pSession,
     clientSession: P2pSession
