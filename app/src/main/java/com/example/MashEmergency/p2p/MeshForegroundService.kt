@@ -6,71 +6,100 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.example.MashEmergency.DataStoreHelper
 import com.example.MashEmergency.R
+import com.example.MashEmergency.data.AlertApiClient
 import com.example.MashEmergency.data.AlertStore
+import com.example.MashEmergency.domain.AlertMessage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MeshForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
-    private var controller: WiFiDirectController? = null
-    private var engine: P2pEngine? = null
-    private var store: AlertStore? = null
+    private lateinit var dataStoreHelper: DataStoreHelper
+    private lateinit var store: AlertStore
+    private lateinit var controller: WiFiDirectController
+    private lateinit var engine: P2pEngine
+    private lateinit var api: AlertApiClient
+
+    private var alarmPlayer: MediaPlayer? = null
+    private var lastAfter: Long = 0L
+    private var pollingStarted = false
 
     override fun onCreate() {
         super.onCreate()
+
+        dataStoreHelper = DataStoreHelper(applicationContext)
+        store = AlertStore(applicationContext, "alerts_main.db")
+        controller = WiFiDirectController(applicationContext)
+
+        val isEmulator = Build.FINGERPRINT.contains("generic", ignoreCase = true) ||
+                Build.MODEL.contains("Emulator", ignoreCase = true) ||
+                Build.MODEL.contains("Android SDK built for x86", ignoreCase = true)
+
+        val baseUrl = if (isEmulator) {
+            "http://10.0.2.2:8080"
+        } else {
+            "http://192.168.1.228:8080"
+        }
+
+        api = AlertApiClient(baseUrl)
+
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification("Mesh-сервис запущен"))
 
-        val appContext = applicationContext
-        val dataStoreHelper = DataStoreHelper(appContext)
+        controller.register()
 
-        store = AlertStore(appContext, "alerts_main.db")
-        controller = WiFiDirectController(appContext)
-
+        serviceScope.launch {
+            controller.state.collect { state ->
+                meshUiState.value = state
+            }
+        }
         engine = P2pEngine(
-            context = appContext,
+            context = applicationContext,
             deviceId = "device-${Build.MODEL}",
-            store = store!!,
-            controller = controller!!,
+            store = store,
+            controller = controller,
             onStatusChanged = { status ->
+                serviceStatus.value = status
                 updateNotification(status)
                 P2pLog.d("SERVICE", "status=$status")
             },
             onNewAlertReceived = { alert ->
-                P2pLog.d("SERVICE", "new alert received id=${alert.messageId.take(8)}")
-                updateNotification("Новая тревога: ${alert.messageId.take(8)}")
+                handleIncomingAlert(alert, "P2P")
             },
             onTransferStatus = { ts ->
-                P2pLog.d(
-                    "SERVICE",
-                    "transfer direction=${ts.direction} peer=${ts.peerName} delay=${ts.endToEndDelayMs}"
-                )
+                latestTransferStatus.value = ts
             }
         )
 
-        controller?.register()
-
         serviceScope.launch {
-            store?.loadFromDisk()
-            engine?.markExistingAlertsAsSeen()
+            store.loadFromDisk()
+            engine.markExistingAlertsAsSeen()
+            store.all().maxByOrNull { it.timestampUtc }?.let {
+                lastAfter = it.timestampUtc
+            }
 
-            val role = dataStoreHelper.getRole.first()
-            val address = dataStoreHelper.getAddress().first()
-
-            P2pLog.d("SERVICE", "loaded role=$role address=$address")
-
-            engine?.start()
+            serviceStatus.value = "Сервис инициализирован"
+            engine.start()
+            startHttpPollingIfNeeded()
         }
     }
 
@@ -80,6 +109,12 @@ class MeshForegroundService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+
+            ACTION_STOP_ALARM -> {
+                stopAlarm()
+                serviceStatus.value = "Тревога подтверждена"
+            }
+
             ACTION_START, null -> {
                 P2pLog.d("SERVICE", "onStartCommand ACTION_START")
             }
@@ -89,13 +124,121 @@ class MeshForegroundService : Service() {
 
     override fun onDestroy() {
         P2pLog.d("SERVICE", "onDestroy")
-        engine?.stop()
-        controller?.unregister()
+        stopAlarm()
+        engine.stop()
+        controller.unregister()
         serviceScope.cancel()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun hasInternetConnection(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val network = cm.activeNetwork ?: return false
+        val capabilities = cm.getNetworkCapabilities(network) ?: return false
+
+        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    private fun startHttpPollingIfNeeded() {
+        if (pollingStarted) return
+
+        if (!hasInternetConnection()) {
+            P2pLog.d("SERVICE", "HTTP polling skipped: no internet connection")
+            serviceStatus.value = "Нет интернета: HTTP polling отключён"
+            return
+        }
+
+        pollingStarted = true
+
+        serviceScope.launch {
+            while (true) {
+                try {
+                    if (!hasInternetConnection()) {
+                        serviceStatus.value = "Интернет пропал: HTTP polling на паузе"
+                        P2pLog.d("SERVICE", "HTTP polling paused: internet lost")
+                        delay(5000)
+                        continue
+                    }
+
+                    val address = dataStoreHelper.getAddress().first().trim()
+                    val beforeCount = store.all().size
+                    val newAlerts = withContext(Dispatchers.IO) { api.fetchAlerts(lastAfter) }
+
+                    if (newAlerts.isNotEmpty()) {
+                        val filtered = if (address.isBlank()) {
+                            newAlerts
+                        } else {
+                            newAlerts.filter { it.address.contains(address, ignoreCase = true) }
+                        }
+
+                        if (filtered.isNotEmpty()) {
+                            filtered.forEach { store.upsert(it) }
+                            lastAfter = maxOf(lastAfter, newAlerts.maxOf { it.timestampUtc })
+
+                            val afterCount = store.all().size
+                            if (afterCount > beforeCount) {
+                                val newest = filtered.maxByOrNull { it.timestampUtc }
+                                if (newest != null) {
+                                    handleIncomingAlert(newest, "HTTP")
+                                    engine.onSeedAlertAdded()
+                                }
+                            }
+                        } else {
+                            lastAfter = maxOf(lastAfter, newAlerts.maxOf { it.timestampUtc })
+                        }
+                    }
+                } catch (e: Exception) {
+                    val msg = "HTTP polling error: ${e.javaClass.simpleName}: ${e.message}"
+                    serviceStatus.value = msg
+                    P2pLog.e("SERVICE", msg, e)
+                }
+
+                delay(5000)
+            }
+        }
+    }
+
+    private fun handleIncomingAlert(alert: AlertMessage, source: String) {
+        latestAlertEvent.tryEmit(alert)
+        latestAlertState.value = alert
+        serviceStatus.value = "Получена тревога ($source): ${alert.messageId.take(8)}"
+        updateNotification("Тревога: ${alert.messageId.take(8)}")
+        startAlarm()
+        P2pLog.d("SERVICE", "handleIncomingAlert source=$source id=${alert.messageId.take(8)}")
+    }
+
+    private fun startAlarm() {
+        if (alarmPlayer != null) return
+
+        runCatching {
+            val uri =
+                android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_ALARM)
+                    ?: android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_NOTIFICATION)
+
+            alarmPlayer = MediaPlayer().apply {
+                setDataSource(applicationContext, uri)
+                setAudioStreamType(AudioManager.STREAM_ALARM)
+                isLooping = true
+                prepare()
+                start()
+            }
+        }.onFailure {
+            val msg = "Не удалось включить сирену: ${it.message}"
+            serviceStatus.value = msg
+            P2pLog.e("SERVICE", msg, it)
+        }
+    }
+
+    private fun stopAlarm() {
+        runCatching {
+            alarmPlayer?.stop()
+            alarmPlayer?.release()
+        }
+        alarmPlayer = null
+    }
 
     private fun buildNotification(text: String): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -103,7 +246,7 @@ class MeshForegroundService : Service() {
             .setContentTitle("MashEmergency Mesh")
             .setContentText(text)
             .setOngoing(true)
-            .setSilent(true)
+            .setSilent(false)
             .build()
     }
 
@@ -133,6 +276,13 @@ class MeshForegroundService : Service() {
 
         const val ACTION_START = "com.example.MashEmergency.action.START_MESH"
         const val ACTION_STOP = "com.example.MashEmergency.action.STOP_MESH"
+        const val ACTION_STOP_ALARM = "com.example.MashEmergency.action.STOP_ALARM"
+
+        val latestAlertEvent = MutableSharedFlow<AlertMessage>(extraBufferCapacity = 1)
+        val latestAlertState = MutableStateFlow<AlertMessage?>(null)
+        val latestTransferStatus = MutableStateFlow<TransferStatus?>(null)
+        val serviceStatus = MutableStateFlow("Сервис не запущен")
+        val meshUiState = MutableStateFlow(P2pUiState())
 
         fun start(context: Context) {
             val intent = Intent(context, MeshForegroundService::class.java).apply {
@@ -149,6 +299,13 @@ class MeshForegroundService : Service() {
         fun stop(context: Context) {
             val intent = Intent(context, MeshForegroundService::class.java).apply {
                 action = ACTION_STOP
+            }
+            context.startService(intent)
+        }
+
+        fun stopAlarm(context: Context) {
+            val intent = Intent(context, MeshForegroundService::class.java).apply {
+                action = ACTION_STOP_ALARM
             }
             context.startService(intent)
         }

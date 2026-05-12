@@ -6,6 +6,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
@@ -13,12 +14,6 @@ import java.net.SocketTimeoutException
 object WiFiDirectTcpBridge {
     const val PORT = 8988
 
-    /**
-     * GO теперь принимает несколько клиентов подряд в одном окне ожидания.
-     *
-     * serverAcceptWindowMs — сколько максимум GO держит сервер открытым.
-     * acceptIdleTimeoutMs — сколько ждать следующего клиента перед завершением окна.
-     */
     suspend fun syncAsGo(
         serverSession: P2pSession,
         serverAcceptWindowMs: Long = 8_000L,
@@ -78,13 +73,18 @@ object WiFiDirectTcpBridge {
         var lastError: Exception? = null
         var socket: Socket? = null
 
-        for (attempt in 1..4) {
+        for (attempt in 1..6) {
             try {
                 P2pLog.d(
                     "SYNC",
                     "CLIENT tcp connect attempt=$attempt host=${goAddress.hostAddress}:$PORT"
                 )
-                socket = Socket(goAddress, PORT)
+
+                val s = Socket()
+                s.soTimeout = 5_000
+                s.connect(InetSocketAddress(goAddress.hostAddress, PORT), 2_000)
+
+                socket = s
                 break
             } catch (e: Exception) {
                 lastError = e
@@ -92,15 +92,13 @@ object WiFiDirectTcpBridge {
                     "SYNC",
                     "CLIENT tcp connect failed attempt=$attempt: ${e.javaClass.simpleName}: ${e.message}"
                 )
-                delay(500)
+                delay(700)
             }
         }
 
         val s = socket ?: throw (lastError ?: IllegalStateException("TCP connect failed"))
 
         s.use {
-            it.soTimeout = 5_000
-
             val reader = it.getInputStream().bufferedReader()
             val writer = it.getOutputStream().bufferedWriter()
 

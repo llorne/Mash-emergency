@@ -1,9 +1,11 @@
 package com.example.MashEmergency.p2p
 
+import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.net.NetworkInfo
 import android.net.wifi.WpsInfo
 import android.net.wifi.p2p.WifiP2pConfig
@@ -12,7 +14,8 @@ import android.net.wifi.p2p.WifiP2pDeviceList
 import android.net.wifi.p2p.WifiP2pManager
 import android.net.wifi.p2p.WifiP2pManager.ConnectionInfoListener
 import android.net.wifi.p2p.WifiP2pManager.PeerListListener
-import androidx.annotation.RequiresPermission
+import android.os.Build
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.net.InetAddress
@@ -45,7 +48,10 @@ class WiFiDirectController(private val context: Context) {
 
     private var lastRequestedPeerName: String? = null
     private var connectRequestedAtMs: Long = 0L
+    private var discoverStartedAtMs: Long = 0L
     private var lastFailureReason: Int? = null
+
+    private val discoverTimeoutMs = 12_000L
 
     private val peerListListener = PeerListListener { peers: WifiP2pDeviceList ->
         val filteredDevices = peers.deviceList.filter { shouldUseAsPeer(it) }
@@ -68,9 +74,10 @@ class WiFiDirectController(private val context: Context) {
             else -> "Найдено подходящих устройств: ${list.size}"
         }
 
+        // Обновляем только список и статус, не прерываем флаги поиска,
+        // так как сканирование физически еще продолжается в фоне.
         _state.value = current.copy(
             peers = list,
-            discovering = false,
             status = statusText
         )
     }
@@ -78,6 +85,7 @@ class WiFiDirectController(private val context: Context) {
     private val connectionInfoListener = ConnectionInfoListener { info ->
         if (info.groupFormed) {
             connectRequestedAtMs = 0L
+            discoverStartedAtMs = 0L
             lastFailureReason = null
 
             P2pLog.d(
@@ -126,10 +134,15 @@ class WiFiDirectController(private val context: Context) {
 
                 WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
                     P2pLog.d("WFD", "WIFI_P2P_PEERS_CHANGED_ACTION")
-                    manager.requestPeers(channel, peerListListener)
+                    if (hasP2pPermissions()) {
+                        manager.requestPeers(channel, peerListListener)
+                    } else {
+                        P2pLog.d("WFD", "requestPeers skipped: no permissions")
+                    }
                 }
 
                 WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
+                    @Suppress("DEPRECATION")
                     val networkInfo =
                         intent.getParcelableExtra<NetworkInfo>(WifiP2pManager.EXTRA_NETWORK_INFO)
 
@@ -177,30 +190,76 @@ class WiFiDirectController(private val context: Context) {
         runCatching { context.unregisterReceiver(receiver) }
     }
 
-    @RequiresPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
+    private fun hasP2pPermissions(): Boolean {
+        val fineLocationGranted =
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+
+        val nearbyGranted =
+            if (Build.VERSION.SDK_INT >= 33) {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.NEARBY_WIFI_DEVICES
+                ) == PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
+
+        return fineLocationGranted && nearbyGranted
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
     fun discover() {
+        lastFailureReason = null // Сброс старой ошибки перед новым действием
         val current = _state.value
+
         if (!current.enabled) {
             _state.value = current.copy(status = "Wi-Fi Direct выключен")
             P2pLog.d("WFD", "discover skipped: disabled")
             return
         }
-        if (current.discovering) {
-            P2pLog.d("WFD", "discover skipped: already discovering")
+
+        if (!hasP2pPermissions()) {
+            _state.value = current.copy(
+                discovering = false,
+                status = "Нет разрешений для Wi-Fi Direct"
+            )
+            P2pLog.d("WFD", "discover skipped: no permissions")
             return
         }
-        if (current.connecting) {
-            P2pLog.d("WFD", "discover skipped: connecting in progress")
-            return
-        }
+
         if (current.connected) {
             P2pLog.d("WFD", "discover skipped: already connected")
             return
         }
 
+        if (current.connecting) {
+            P2pLog.d("WFD", "discover skipped: connecting in progress")
+            return
+        }
+
+        if (current.discovering) {
+            val stuck = isDiscoverStuck(discoverTimeoutMs)
+            if (!stuck) {
+                P2pLog.d("WFD", "discover skipped: already discovering")
+                return
+            }
+
+            P2pLog.d("WFD", "discover watchdog: previous discovery stuck -> reset discovering flag")
+            discoverStartedAtMs = 0L
+            _state.value = current.copy(
+                discovering = false,
+                status = "Перезапуск поиска устройств..."
+            )
+        }
+
         P2pLog.d("WFD", "discover requested")
 
-        _state.value = current.copy(
+        discoverStartedAtMs = System.currentTimeMillis()
+
+        _state.value = _state.value.copy(
             discovering = true,
             status = "Поиск устройств..."
         )
@@ -208,29 +267,49 @@ class WiFiDirectController(private val context: Context) {
         manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 P2pLog.d("WFD", "discover success")
+
                 _state.value = _state.value.copy(
                     discovering = true,
                     status = "Поиск устройств..."
                 )
-            }
+
+                runCatching {
+                    manager.requestPeers(channel, peerListListener)
+                }.onFailure {
+                    P2pLog.e("WFD", "requestPeers after discover success failed", it)
+                }
+                }
 
             override fun onFailure(reason: Int) {
                 lastFailureReason = reason
+                discoverStartedAtMs = 0L
                 P2pLog.d("WFD", "discover failure: $reason")
+
                 _state.value = _state.value.copy(
                     discovering = false,
-                    status = if (reason == 2) "Wi-Fi Direct занят, повтор позже" else "Ошибка поиска: $reason"
+                    status = if (reason == 2) {
+                        "Wi-Fi Direct занят, повтор позже"
+                    } else {
+                        "Ошибка поиска: $reason"
+                    }
                 )
             }
         })
     }
-
-    @RequiresPermission(allOf = [
-        android.Manifest.permission.ACCESS_FINE_LOCATION,
-        android.Manifest.permission.NEARBY_WIFI_DEVICES
-    ])
+    @android.annotation.SuppressLint("MissingPermission")
     fun connect(deviceAddress: String) {
+        lastFailureReason = null // Сброс старой ошибки перед новым действием
         val current = _state.value
+
+        if (!hasP2pPermissions()) {
+            _state.value = current.copy(
+                connecting = false,
+                status = "Нет разрешений для Wi-Fi Direct"
+            )
+            P2pLog.d("WFD", "connect skipped: no permissions")
+            return
+        }
+
         if (current.connected || current.connecting) {
             P2pLog.d(
                 "WFD",
@@ -275,7 +354,11 @@ class WiFiDirectController(private val context: Context) {
                 connectRequestedAtMs = 0L
                 _state.value = _state.value.copy(
                     connecting = false,
-                    status = if (reason == 2) "Подсистема занята, повтор позже" else "Ошибка подключения: $reason"
+                    status = if (reason == 2) {
+                        "Подсистема занята, повтор позже"
+                    } else {
+                        "Ошибка подключения: $reason"
+                    }
                 )
             }
         })
@@ -288,14 +371,18 @@ class WiFiDirectController(private val context: Context) {
         return System.currentTimeMillis() - connectRequestedAtMs > timeoutMs
     }
 
-    @RequiresPermission(allOf = [
-        android.Manifest.permission.ACCESS_FINE_LOCATION,
-        android.Manifest.permission.NEARBY_WIFI_DEVICES
-    ])
+    fun isDiscoverStuck(timeoutMs: Long): Boolean {
+        val current = _state.value
+        if (!current.discovering) return false
+        if (discoverStartedAtMs == 0L) return false
+        return System.currentTimeMillis() - discoverStartedAtMs > timeoutMs
+    }
+
     fun resetStuckConnectionAttempt() {
         P2pLog.d("WFD", "resetStuckConnectionAttempt()")
 
         connectRequestedAtMs = 0L
+        discoverStartedAtMs = 0L
 
         _state.value = _state.value.copy(
             connecting = false,
@@ -306,6 +393,11 @@ class WiFiDirectController(private val context: Context) {
             connectedPeerName = null,
             status = "Сброс зависшего подключения"
         )
+
+        if (!hasP2pPermissions()) {
+            P2pLog.d("WFD", "reset skipped: no permissions")
+            return
+        }
 
         manager.cancelConnect(channel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
@@ -328,14 +420,22 @@ class WiFiDirectController(private val context: Context) {
         })
     }
 
-    @RequiresPermission(allOf = [
-        android.Manifest.permission.ACCESS_FINE_LOCATION,
-        android.Manifest.permission.NEARBY_WIFI_DEVICES
-    ])
     fun disconnect() {
+        if (!hasP2pPermissions()) {
+            _state.value = _state.value.copy(
+                connecting = false,
+                discovering = false,
+                connected = false,
+                status = "Нет разрешений для Wi-Fi Direct"
+            )
+            P2pLog.d("WFD", "disconnect skipped: no permissions")
+            return
+        }
+
         P2pLog.d("WFD", "disconnect/removeGroup")
 
         connectRequestedAtMs = 0L
+        discoverStartedAtMs = 0L
 
         manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
@@ -355,6 +455,7 @@ class WiFiDirectController(private val context: Context) {
                 P2pLog.d("WFD", "removeGroup failure: $reason")
                 _state.value = _state.value.copy(
                     connecting = false,
+                    discovering = false,
                     status = "Ошибка removeGroup: $reason"
                 )
             }

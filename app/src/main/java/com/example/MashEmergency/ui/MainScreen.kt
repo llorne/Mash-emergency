@@ -1,5 +1,5 @@
 package com.example.MashEmergency
-
+import com.example.MashEmergency.p2p.PeerUi
 import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -13,27 +13,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.example.MashEmergency.data.AlertApiClient
-import com.example.MashEmergency.data.AlertStore
 import com.example.MashEmergency.domain.AlertMessage
-import com.example.MashEmergency.p2p.P2pEngine
-import com.example.MashEmergency.p2p.P2pSession
+import com.example.MashEmergency.p2p.MeshForegroundService
 import com.example.MashEmergency.p2p.TransferStatus
-import com.example.MashEmergency.p2p.WiFiDirectController
 import com.example.MashEmergency.ui.PickBuildingDialog
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.BufferedReader
-import java.io.BufferedWriter
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
-import java.net.InetAddress
-import java.net.ServerSocket
-import java.net.Socket
 import java.util.UUID
 
 @Composable
@@ -41,58 +28,34 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val storeA = remember { AlertStore(context, "alerts_main.db") }
-    val storeB = remember { AlertStore() }
-
     var address by remember { mutableStateOf("") }
     var role by remember { mutableStateOf("user") }
     val isAdmin = role == "admin"
 
-    var status by remember { mutableStateOf("Готов") }
-    var transferStatus by remember { mutableStateOf<TransferStatus?>(null) }
+    var localStatus by remember { mutableStateOf("Готов") }
     var showPickDialog by remember { mutableStateOf(false) }
-    var isLoopbackSyncing by remember { mutableStateOf(false) }
-
     var lastShownAlertId by remember { mutableStateOf<String?>(null) }
-
     var activeAlert by remember { mutableStateOf<AlertMessage?>(null) }
-    var alarmPlayer by remember { mutableStateOf<android.media.MediaPlayer?>(null) }
 
-    fun startAlarm() {
-        if (alarmPlayer != null) return
-        runCatching {
-            val uri =
-                android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_ALARM)
-                    ?: android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_NOTIFICATION)
+    val serviceStatus by MeshForegroundService.serviceStatus.collectAsState()
+    val serviceTransferStatus by MeshForegroundService.latestTransferStatus.collectAsState()
+    val latestAlertState by MeshForegroundService.latestAlertState.collectAsState()
+    val meshUiState by MeshForegroundService.meshUiState.collectAsState()
 
-            alarmPlayer = android.media.MediaPlayer().apply {
-                setDataSource(context, uri)
-                setAudioStreamType(android.media.AudioManager.STREAM_ALARM)
-                isLooping = true
-                prepare()
-                start()
+    val permLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { }
+
+    fun requestRuntimePerms() {
+        val perms = buildList {
+            add(Manifest.permission.ACCESS_FINE_LOCATION)
+            if (Build.VERSION.SDK_INT >= 33) {
+                add(Manifest.permission.NEARBY_WIFI_DEVICES)
+                add(Manifest.permission.POST_NOTIFICATIONS)
             }
-        }.onFailure {
-            status = "Не удалось воспроизвести сигнал: ${it.message}"
-        }
-    }
+        }.toTypedArray()
 
-    fun stopAlarm() {
-        runCatching {
-            alarmPlayer?.stop()
-            alarmPlayer?.release()
-        }
-        alarmPlayer = null
-    }
-
-    fun notifyIfNewAlertAppeared(source: String) {
-        val newest = storeA.all().maxByOrNull { it.timestampUtc } ?: return
-        if (newest.messageId != lastShownAlertId) {
-            lastShownAlertId = newest.messageId
-            activeAlert = newest
-            startAlarm()
-            status = "Получена тревога ($source): ${newest.messageId.take(8)}"
-        }
+        permLauncher.launch(perms)
     }
 
     val isEmulator = Build.FINGERPRINT.contains("generic", ignoreCase = true) ||
@@ -107,91 +70,20 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
 
     val api = remember { AlertApiClient(baseUrl) }
 
-    var lastAfter by remember { mutableStateOf(0L) }
-
-    val p2pController = remember { WiFiDirectController(context) }
-    val p2pState by p2pController.state.collectAsState()
-
-    val p2pEngine = remember {
-        P2pEngine(
-            context = context,
-            deviceId = "device-${Build.MODEL}",
-            store = storeA,
-            controller = p2pController,
-            onStatusChanged = { newStatus -> status = newStatus },
-            onNewAlertReceived = { alert ->
-                if (alert.messageId != lastShownAlertId) {
-                    lastShownAlertId = alert.messageId
-                    activeAlert = alert
-                    startAlarm()
-                    status = "Получена тревога (Wi-Fi Direct): ${alert.messageId.take(8)}"
-                }
-            },
-            onTransferStatus = { ts ->
-                transferStatus = ts
-            }
-        )
-    }
-
-    DisposableEffect(Unit) {
-        p2pController.register()
-        p2pEngine.start()
-
-        onDispose {
-            p2pEngine.stop()
-            p2pController.unregister()
-            stopAlarm()
-        }
-    }
-
-    val p2pPermLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { }
-
-    fun requestP2pPerms() {
-        val perms = buildList {
-            add(Manifest.permission.ACCESS_FINE_LOCATION)
-            if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.NEARBY_WIFI_DEVICES)
-        }.toTypedArray()
-        p2pPermLauncher.launch(perms)
-    }
-
     LaunchedEffect(Unit) {
-        storeA.loadFromDisk()
-
         address = dataStoreHelper.getAddress().first()
         role = dataStoreHelper.getRole.first()
 
-        storeA.all().maxByOrNull { it.timestampUtc }?.let {
-            lastShownAlertId = it.messageId
-        }
-
-        p2pEngine.markExistingAlertsAsSeen()
+        requestRuntimePerms()
+        MeshForegroundService.start(context)
     }
 
-    LaunchedEffect(baseUrl, address) {
-        while (true) {
-            try {
-                val beforeCount = storeA.all().size
-                val newAlerts = withContext(Dispatchers.IO) { api.fetchAlerts(lastAfter) }
-
-                if (newAlerts.isNotEmpty()) {
-                    val filtered = newAlerts
-
-                    filtered.forEach { storeA.upsert(it) }
-                    lastAfter = maxOf(lastAfter, newAlerts.maxOf { it.timestampUtc })
-
-                    val afterCount = storeA.all().size
-                    if (afterCount > beforeCount) {
-                        notifyIfNewAlertAppeared("сервер")
-                        p2pEngine.onSeedAlertAdded()
-                    }
-                }
-            } catch (e: Exception) {
-                status = "fetch error: ${e.javaClass.simpleName}: ${e.message}"
-            }
-
-            delay(5000)
+    LaunchedEffect(latestAlertState?.messageId) {
+        val alert = latestAlertState ?: return@LaunchedEffect
+        if (alert.messageId != lastShownAlertId) {
+            lastShownAlertId = alert.messageId
+            activeAlert = alert
+            localStatus = "Получена тревога: ${alert.messageId.take(8)}"
         }
     }
 
@@ -203,9 +95,9 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
             confirmButton = {
                 Button(
                     onClick = {
-                        stopAlarm()
+                        MeshForegroundService.stopAlarm(context)
                         activeAlert = null
-                        status = "Тревога подтверждена"
+                        localStatus = "Тревога подтверждена"
                     }
                 ) {
                     Text("ОК")
@@ -231,19 +123,17 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                     senderDeviceId = "device-A"
                 )
 
-                status = "Отправка тревоги на сервер..."
+                localStatus = "Отправка тревоги на сервер..."
                 scope.launch {
                     try {
                         val published = withContext(Dispatchers.IO) { api.publishAlert(alertLocal) }
-                        if (published != null) {
-                            storeA.upsert(published)
-                            status = "Тревога отправлена: ${published.messageId.take(8)}"
-                            p2pEngine.onSeedAlertAdded()
+                        localStatus = if (published != null) {
+                            "Тревога отправлена: ${published.messageId.take(8)}"
                         } else {
-                            status = "Ошибка отправки тревоги на сервер"
+                            "Ошибка отправки тревоги на сервер"
                         }
                     } catch (e: Exception) {
-                        status = "Сервер недоступен: ${e.javaClass.simpleName}"
+                        localStatus = "Сервер недоступен: ${e.javaClass.simpleName}"
                     }
                 }
             }
@@ -275,11 +165,15 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
             OutlinedButton(
                 onClick = {
                     scope.launch {
-                        status = "Сброс тревог на сервере..."
+                        localStatus = "Сброс тревог на сервере..."
                         val ok = withContext(Dispatchers.IO) {
                             runCatching { api.resetAlerts() }.getOrDefault(false)
                         }
-                        status = if (ok) "Сервер очищен" else "Ошибка очистки (нет /alerts/reset?)"
+                        localStatus = if (ok) {
+                            "Сервер очищен"
+                        } else {
+                            "Ошибка очистки (нет /alerts/reset?)"
+                        }
                     }
                 },
                 modifier = Modifier.fillMaxWidth()
@@ -295,71 +189,42 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                 modifier = Modifier.padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("Wi-Fi Direct", style = MaterialTheme.typography.titleMedium)
-                Text(p2pState.status)
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { requestP2pPerms() }) {
-                        Text("Разрешения")
-                    }
-                    OutlinedButton(
-                        onClick = { p2pController.discover() },
-                        enabled = p2pState.enabled
-                    ) {
-                        Text("Поиск")
-                    }
-                    OutlinedButton(
-                        onClick = { p2pController.disconnect() },
-                        enabled = p2pState.connected
-                    ) {
-                        Text("Отключить")
-                    }
+                Text("Mesh-сервис", style = MaterialTheme.typography.titleMedium)
+                Text(serviceStatus)
+                OutlinedButton(
+                    onClick = { requestRuntimePerms() },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Запросить разрешения")
                 }
+            }
+            Card(Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Wi-Fi Direct", style = MaterialTheme.typography.titleMedium)
+                    Text("Статус: ${meshUiState.status}")
+                    Text("Connected: ${meshUiState.connected}")
+                    Text("Connecting: ${meshUiState.connecting}")
+                    Text("GO: ${meshUiState.isGroupOwner}")
+                    Text("GO IP: ${meshUiState.groupOwnerAddress?.hostAddress ?: "—"}")
 
-                Text("Устройства рядом:")
-                if (p2pState.peers.isEmpty()) {
-                    Text("— не найдены —")
-                } else {
-                    p2pState.peers.forEach { peer ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(peer.name)
-                            Button(onClick = { p2pController.connect(peer.address) }) {
-                                Text("Connect")
-                            }
+                    Divider()
+
+                    Text("Видимые устройства:")
+                    if (meshUiState.peers.isEmpty()) {
+                        Text("— устройств не видно —")
+                    } else {
+                        meshUiState.peers.forEach { peer ->
+                            Text("• ${peer.name} (${peer.address})")
                         }
                     }
                 }
             }
         }
 
-        OutlinedButton(
-            onClick = {
-                scope.launch {
-                    if (isLoopbackSyncing) return@launch
-                    isLoopbackSyncing = true
-                    status = "Loopback sync..."
-                    try {
-                        val sessionA = P2pSession("device-A", storeA)
-                        val sessionB = P2pSession("device-B", storeB)
-                        loopbackSyncTcpSafe(sessionA, sessionB)
-                        status = "Loopback OK. A=${storeA.all().size}, B=${storeB.all().size}"
-                    } catch (e: Exception) {
-                        status = "Loopback error: ${e.javaClass.simpleName}: ${e.message}"
-                    } finally {
-                        isLoopbackSyncing = false
-                    }
-                }
-            },
-            enabled = !isLoopbackSyncing,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(if (isLoopbackSyncing) "Loopback..." else "Тест протокола (loopback)")
-        }
-
-        transferStatus?.let { ts ->
+        serviceTransferStatus?.let { ts: TransferStatus ->
             Divider()
             Text("Сетевой статус", style = MaterialTheme.typography.titleMedium)
             Text("Направление: ${if (ts.direction == "RECEIVED") "Получено" else "Отправлено"}")
@@ -372,49 +237,7 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         }
 
         Divider()
-        Text("Status: $status")
+        Text("Локальный статус: $localStatus")
+        Text("Статус сервиса: $serviceStatus")
     }
 }
-
-private suspend fun loopbackSyncTcpSafe(
-    serverSession: P2pSession,
-    clientSession: P2pSession
-) = coroutineScope {
-    val serverSocket = withContext(Dispatchers.IO) {
-        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
-    }
-    val port = serverSocket.localPort
-
-    val serverJob = async(Dispatchers.IO) {
-        serverSocket.use { ss ->
-            ss.soTimeout = 4000
-            val socket = ss.accept()
-            socket.use {
-                it.soTimeout = 4000
-                val reader = it.getInputStream().bufferedReader()
-                val writer = it.getOutputStream().bufferedWriter()
-                serverSession.runAsServer(reader, writer)
-                writer.flush()
-            }
-        }
-    }
-
-    val clientJob = async(Dispatchers.IO) {
-        Socket("127.0.0.1", port).use { sock ->
-            sock.soTimeout = 4000
-            val reader = sock.getInputStream().bufferedReader()
-            val writer = sock.getOutputStream().bufferedWriter()
-            clientSession.runAsClient(reader, writer)
-            writer.flush()
-        }
-    }
-
-    serverJob.await()
-    clientJob.await()
-}
-
-private fun Socket.bufferedReader(): BufferedReader =
-    BufferedReader(InputStreamReader(getInputStream()))
-
-private fun Socket.bufferedWriter(): BufferedWriter =
-    BufferedWriter(OutputStreamWriter(getOutputStream()))
