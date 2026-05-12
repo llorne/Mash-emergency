@@ -10,6 +10,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.random.Random
 
 class P2pEngine(
     private val context: Context,
@@ -28,35 +29,39 @@ class P2pEngine(
 
     private var running = false
 
-    private var burstModeUntil = 0L
+    // relay-state
     private var hasPendingRelay = false
     private var pendingRelayMessageId: String? = null
     private var lastSeenNewestId: String? = null
+    private var lastNotifiedMessageId: String? = null
 
-    private var lastDiscoverAt = 0L
+    // timing
+    private var burstModeUntil = 0L
     private var lastConnectAt = 0L
     private var lastSyncAt = 0L
-    private var lastBusyAt = 0L
+    private var lastBusyUntil = 0L
     private var lastDisconnectAt = 0L
 
-    private var lastNotifiedMessageId: String? = null
+    // targeting
     private var nextPeerIndex = 0
     private var currentTargetPeerAddress: String? = null
 
-    private val passiveDiscoverIntervalMs = 30_000L
-    private val activeDiscoverIntervalMs = 7_000L
-    private val connectCooldownMs = 12_000L
-    private val syncCooldownMs = 8_000L
-    private val connectTimeoutMs = 15_000L
-    private val busyBackoffMs = 15_000L
+    // intervals
+    private val activeConnectCooldownMs = 8_000L
+    private val syncCooldownMs = 5_000L
+    private val connectTimeoutMs = 12_000L
 
-    // обычное удержание соединения после sync
-    private val normalPostSyncHoldMs = 12_000L
+    // после BUSY ждём дольше и с джиттером, чтобы узлы не били одновременно
+    private val busyBackoffBaseMs = 10_000L
+    private val busyBackoffJitterMs = 6_000L
 
-    // если получили НОВУЮ тревогу — быстро освобождаем канал
-    private val relayPostSyncHoldMs = 2_000L
+    // если получили новую тревогу — быстро выходим из текущей группы
+    private val fastDisconnectAfterReceiveMs = 1_000L
 
-    private val disconnectCooldownMs = 5_000L
+    // если просто обменялись без новой тревоги — можно подержать чуть дольше
+    private val normalPostSyncHoldMs = 8_000L
+
+    private val disconnectCooldownMs = 4_000L
     private val burstDurationMs = 45_000L
 
     fun start() {
@@ -74,7 +79,7 @@ class P2pEngine(
                     P2pLog.e("ENGINE", "tick error", e)
                     onStatusChanged("P2P engine error: ${e.javaClass.simpleName}: ${e.message}")
                 }
-                delay(2000)
+                delay(1500)
             }
         }
     }
@@ -91,19 +96,11 @@ class P2pEngine(
         scope.cancel()
     }
 
-    /**
-     * Вызывать только когда узел реально получил НОВУЮ тревогу
-     * и теперь должен ретранслировать её дальше.
-     */
     fun onSeedAlertAdded() {
         val newest = store.all().firstOrNull() ?: return
         markRelayNeeded(newest, "onSeedAlertAdded")
     }
 
-    /**
-     * Вызывать после загрузки старых тревог из БД,
-     * чтобы они не запускали ретрансляцию.
-     */
     fun markExistingAlertsAsSeen() {
         val newest = store.all().firstOrNull()
         lastSeenNewestId = newest?.messageId
@@ -116,22 +113,30 @@ class P2pEngine(
         val state = controller.state.value
         val now = System.currentTimeMillis()
 
+        // 1) таймаут зависшего connect
         if (controller.isConnectionAttemptTimedOut(connectTimeoutMs)) {
             P2pLog.d("ENGINE", "connection attempt timed out -> reset")
             runCatching { controller.resetStuckConnectionAttempt() }
                 .onFailure { P2pLog.e("ENGINE", "resetStuckConnectionAttempt failed", it) }
+
             currentTargetPeerAddress = null
-            lastBusyAt = now
+            setBusyBackoff(now, "connect-timeout")
             return
         }
 
-        if (controller.lastFailureWasBusy()) {
-            if (now - lastBusyAt < busyBackoffMs) {
-                P2pLog.d("ENGINE", "busy backoff active")
-                return
-            }
+        // 2) BUSY backoff
+        if (now < lastBusyUntil) {
+            P2pLog.d("ENGINE", "busy backoff active until=$lastBusyUntil")
+            return
         }
 
+        // 3) consume BUSY один раз и сбрасываем его
+        if (controller.consumeBusyFailure()) {
+            setBusyBackoff(now, "consumeBusyFailure")
+            return
+        }
+
+        // 4) если уже connected — занимаемся sync
         if (state.connected) {
             if (state.isGroupOwner) {
                 maybeRunGoServer(state)
@@ -141,39 +146,26 @@ class P2pEngine(
             return
         }
 
+        // 5) если connect ещё идёт — ждём
         if (state.connecting) {
             P2pLog.d("ENGINE", "tick: waiting for connect to finish")
             return
         }
 
-        val discoverInterval = if (hasPendingRelay || now < burstModeUntil) {
-            activeDiscoverIntervalMs
-        } else {
-            passiveDiscoverIntervalMs
-        }
-
-        if (state.peers.isEmpty()) {
-            if (now - lastDiscoverAt >= discoverInterval && now - lastBusyAt >= busyBackoffMs) {
-                lastDiscoverAt = now
-                P2pLog.d(
-                    "ENGINE",
-                    "discover() peers=0 connected=false activeRelay=$hasPendingRelay"
-                )
-                runCatching { controller.discover() }
-                    .onFailure {
-                        P2pLog.e("ENGINE", "discover failed", it)
-                        onStatusChanged("Wi-Fi Direct discover error: ${it.message}")
-                    }
-            }
-            return
-        }
-
+        // 6) пассивный узел сам ничего не инициирует
         if (!hasPendingRelay) {
             P2pLog.d("ENGINE", "passive mode: peers visible, but no pending relay")
             return
         }
 
-        if (now - lastConnectAt < connectCooldownMs) {
+        // 7) активный узел работает только если peers уже видны
+        if (state.peers.isEmpty()) {
+            P2pLog.d("ENGINE", "active relay, but peers list is empty")
+            return
+        }
+
+        // 8) cooldown после connect/disconnect
+        if (now - lastConnectAt < activeConnectCooldownMs) {
             P2pLog.d("ENGINE", "connect cooldown active")
             return
         }
@@ -183,13 +175,8 @@ class P2pEngine(
             return
         }
 
-        if (now - lastBusyAt < busyBackoffMs) {
-            P2pLog.d("ENGINE", "post-busy cooldown active")
-            return
-        }
-
-        val peer = chooseNextPeer(state)
-        if (peer == null) {
+        // 9) выбираем peer и коннектимся
+        val peer = chooseNextPeer(state) ?: run {
             P2pLog.d("ENGINE", "no peer selected")
             return
         }
@@ -241,10 +228,7 @@ class P2pEngine(
             onStatusChanged("Wi-Fi Direct: GO ждёт клиента...")
 
             try {
-                val session = P2pSession(
-                    deviceId = deviceId,
-                    store = store
-                )
+                val session = P2pSession(deviceId = deviceId, store = store)
                 WiFiDirectTcpBridge.syncAsGo(session)
 
                 val syncDuration = System.currentTimeMillis() - startedAt
@@ -288,7 +272,7 @@ class P2pEngine(
 
                 scheduleDisconnectAfterHold(
                     reason = "GO sync complete",
-                    fast = receivedNewAlert
+                    holdMs = if (receivedNewAlert) fastDisconnectAfterReceiveMs else normalPostSyncHoldMs
                 )
             } catch (e: Exception) {
                 P2pLog.e("SYNC", "GO sync error", e)
@@ -317,10 +301,7 @@ class P2pEngine(
             onStatusChanged("Wi-Fi Direct: клиент синхронизируется с GO...")
 
             try {
-                val session = P2pSession(
-                    deviceId = deviceId,
-                    store = store
-                )
+                val session = P2pSession(deviceId = deviceId, store = store)
                 WiFiDirectTcpBridge.syncAsClient(goIp, session)
 
                 val syncDuration = System.currentTimeMillis() - startedAt
@@ -364,7 +345,7 @@ class P2pEngine(
 
                 scheduleDisconnectAfterHold(
                     reason = "CLIENT sync complete",
-                    fast = receivedNewAlert
+                    holdMs = if (receivedNewAlert) fastDisconnectAfterReceiveMs else normalPostSyncHoldMs
                 )
             } catch (e: Exception) {
                 P2pLog.e("SYNC", "CLIENT sync error", e)
@@ -373,9 +354,8 @@ class P2pEngine(
         }
     }
 
-    private fun scheduleDisconnectAfterHold(reason: String, fast: Boolean) {
+    private fun scheduleDisconnectAfterHold(reason: String, holdMs: Long) {
         scope.launch {
-            val holdMs = if (fast) relayPostSyncHoldMs else normalPostSyncHoldMs
             P2pLog.d("ENGINE", "holding connection before disconnect, reason=$reason, holdMs=$holdMs")
             delay(holdMs)
 
@@ -401,23 +381,14 @@ class P2pEngine(
             hasPendingRelay = true
             pendingRelayMessageId = alert.messageId
             burstModeUntil = System.currentTimeMillis() + burstDurationMs
-            P2pLog.d(
-                "ENGINE",
-                "markRelayNeeded source=$source id=${alert.messageId.take(8)}"
-            )
+            P2pLog.d("ENGINE", "markRelayNeeded source=$source id=${alert.messageId.take(8)}")
         } else {
-            P2pLog.d(
-                "ENGINE",
-                "markRelayNeeded skipped as already seen source=$source id=${alert.messageId.take(8)}"
-            )
+            P2pLog.d("ENGINE", "markRelayNeeded skipped source=$source id=${alert.messageId.take(8)}")
         }
     }
 
     private fun clearPendingRelay() {
-        P2pLog.d(
-            "ENGINE",
-            "clearPendingRelay id=${pendingRelayMessageId?.take(8)}"
-        )
+        P2pLog.d("ENGINE", "clearPendingRelay id=${pendingRelayMessageId?.take(8)}")
         hasPendingRelay = false
         pendingRelayMessageId = null
     }
@@ -432,5 +403,11 @@ class P2pEngine(
         )
 
         onNewAlertReceived(alert)
+    }
+
+    private fun setBusyBackoff(now: Long, reason: String) {
+        val jitter = Random.nextLong(0L, busyBackoffJitterMs + 1)
+        lastBusyUntil = now + busyBackoffBaseMs + jitter
+        P2pLog.d("ENGINE", "setBusyBackoff reason=$reason until=$lastBusyUntil")
     }
 }

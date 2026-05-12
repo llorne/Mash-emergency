@@ -353,6 +353,12 @@ class WiFiDirectController(private val context: Context) {
 
     fun lastFailureWasBusy(): Boolean = lastFailureReason == 2
 
+    fun consumeBusyFailure(): Boolean {
+        val wasBusy = lastFailureReason == 2
+        lastFailureReason = null
+        return wasBusy
+    }
+
     private fun shouldUseAsPeer(device: WifiP2pDevice): Boolean {
         val name = (device.deviceName ?: "").lowercase(Locale.ROOT)
         val type = (device.primaryDeviceType ?: "").lowercase(Locale.ROOT)
