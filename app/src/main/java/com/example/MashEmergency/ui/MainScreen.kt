@@ -17,6 +17,7 @@ import com.example.MashEmergency.data.AlertStore
 import com.example.MashEmergency.domain.AlertMessage
 import com.example.MashEmergency.p2p.P2pEngine
 import com.example.MashEmergency.p2p.P2pSession
+import com.example.MashEmergency.p2p.TransferStatus
 import com.example.MashEmergency.p2p.WiFiDirectController
 import com.example.MashEmergency.ui.PickBuildingDialog
 import kotlinx.coroutines.Dispatchers
@@ -40,9 +41,7 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    // storeA теперь постоянный
     val storeA = remember { AlertStore(context, "alerts_main.db") }
-    // storeB оставляем in-memory только для loopback-теста
     val storeB = remember { AlertStore() }
 
     var address by remember { mutableStateOf("") }
@@ -50,6 +49,7 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
     val isAdmin = role == "admin"
 
     var status by remember { mutableStateOf("Готов") }
+    var transferStatus by remember { mutableStateOf<TransferStatus?>(null) }
     var showPickDialog by remember { mutableStateOf(false) }
     var isLoopbackSyncing by remember { mutableStateOf(false) }
 
@@ -108,7 +108,6 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
     val api = remember { AlertApiClient(baseUrl) }
 
     var lastAfter by remember { mutableStateOf(0L) }
-    var warmedUp by remember { mutableStateOf(false) }
 
     val p2pController = remember { WiFiDirectController(context) }
     val p2pState by p2pController.state.collectAsState()
@@ -127,6 +126,9 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                     startAlarm()
                     status = "Получена тревога (Wi-Fi Direct): ${alert.messageId.take(8)}"
                 }
+            },
+            onTransferStatus = { ts ->
+                transferStatus = ts
             }
         )
     }
@@ -160,15 +162,14 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         address = dataStoreHelper.getAddress().first()
         role = dataStoreHelper.getRole.first()
 
-        // чтобы старые сохранённые тревоги не всплывали как новые сразу при запуске
         storeA.all().maxByOrNull { it.timestampUtc }?.let {
             lastShownAlertId = it.messageId
         }
+
+        p2pEngine.markExistingAlertsAsSeen()
     }
 
     LaunchedEffect(baseUrl, address) {
-        warmedUp = true
-
         while (true) {
             try {
                 val beforeCount = storeA.all().size
@@ -358,8 +359,19 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
             Text(if (isLoopbackSyncing) "Loopback..." else "Тест протокола (loopback)")
         }
 
-        Divider()
+        transferStatus?.let { ts ->
+            Divider()
+            Text("Сетевой статус", style = MaterialTheme.typography.titleMedium)
+            Text("Направление: ${if (ts.direction == "RECEIVED") "Получено" else "Отправлено"}")
+            Text("Соседний узел: ${ts.peerName}")
+            Text("Исходный senderDeviceId: ${ts.originalSenderId}")
+            Text("ID тревоги: ${ts.alertIdShort}")
+            Text("End-to-end задержка: ${ts.endToEndDelayMs} мс")
+            Text("Длительность Wi-Fi Direct sync: ${ts.syncDurationMs} мс")
+            Text("Сообщений в сессии: ${ts.transferredCount}")
+        }
 
+        Divider()
         Text("Status: $status")
     }
 }

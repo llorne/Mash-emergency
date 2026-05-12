@@ -29,6 +29,7 @@ data class P2pUiState(
     val connected: Boolean = false,
     val isGroupOwner: Boolean = false,
     val groupOwnerAddress: InetAddress? = null,
+    val connectedPeerName: String? = null,
     val status: String = "Idle",
     val discovering: Boolean = false,
     val connecting: Boolean = false
@@ -42,6 +43,10 @@ class WiFiDirectController(private val context: Context) {
     private val _state = MutableStateFlow(P2pUiState(status = "Wi-Fi Direct idle"))
     val state: StateFlow<P2pUiState> = _state
 
+    private var lastRequestedPeerName: String? = null
+    private var connectRequestedAtMs: Long = 0L
+    private var lastFailureReason: Int? = null
+
     private val peerListListener = PeerListListener { peers: WifiP2pDeviceList ->
         val filteredDevices = peers.deviceList.filter { shouldUseAsPeer(it) }
 
@@ -51,6 +56,8 @@ class WiFiDirectController(private val context: Context) {
                 address = it.deviceAddress
             )
         }
+
+        P2pLog.d("WFD", "peers changed: ${list.joinToString { it.name }}")
 
         _state.value = _state.value.copy(
             peers = list,
@@ -65,19 +72,32 @@ class WiFiDirectController(private val context: Context) {
 
     private val connectionInfoListener = ConnectionInfoListener { info ->
         if (info.groupFormed) {
+            connectRequestedAtMs = 0L
+            lastFailureReason = null
+
+            P2pLog.d(
+                "WFD",
+                "connected: GO=${info.isGroupOwner}, GO_IP=${info.groupOwnerAddress?.hostAddress}, peer=$lastRequestedPeerName"
+            )
+
             _state.value = _state.value.copy(
                 connected = true,
                 connecting = false,
                 isGroupOwner = info.isGroupOwner,
                 groupOwnerAddress = info.groupOwnerAddress,
+                connectedPeerName = lastRequestedPeerName,
                 status = "Connected. GO=${info.isGroupOwner}, GO_IP=${info.groupOwnerAddress?.hostAddress}"
             )
         } else {
+            P2pLog.d("WFD", "connectionInfoListener: group not formed")
+            connectRequestedAtMs = 0L
+
             _state.value = _state.value.copy(
                 connected = false,
                 connecting = false,
                 isGroupOwner = false,
                 groupOwnerAddress = null,
+                connectedPeerName = null,
                 status = "Disconnected"
             )
         }
@@ -89,6 +109,9 @@ class WiFiDirectController(private val context: Context) {
                 WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
                     val st = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1)
                     val enabled = st == WifiP2pManager.WIFI_P2P_STATE_ENABLED
+
+                    P2pLog.d("WFD", "state changed: enabled=$enabled")
+
                     _state.value = _state.value.copy(
                         enabled = enabled,
                         status = if (enabled) "Wi-Fi Direct включён" else "Wi-Fi Direct выключен"
@@ -96,19 +119,30 @@ class WiFiDirectController(private val context: Context) {
                 }
 
                 WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
+                    P2pLog.d("WFD", "WIFI_P2P_PEERS_CHANGED_ACTION")
                     manager.requestPeers(channel, peerListListener)
                 }
 
                 WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
-                    val networkInfo = intent.getParcelableExtra<NetworkInfo>(WifiP2pManager.EXTRA_NETWORK_INFO)
+                    val networkInfo =
+                        intent.getParcelableExtra<NetworkInfo>(WifiP2pManager.EXTRA_NETWORK_INFO)
+
+                    P2pLog.d(
+                        "WFD",
+                        "WIFI_P2P_CONNECTION_CHANGED_ACTION isConnected=${networkInfo?.isConnected}"
+                    )
+
                     if (networkInfo?.isConnected == true) {
                         manager.requestConnectionInfo(channel, connectionInfoListener)
                     } else {
+                        connectRequestedAtMs = 0L
+
                         _state.value = _state.value.copy(
                             connected = false,
                             connecting = false,
                             isGroupOwner = false,
                             groupOwnerAddress = null,
+                            connectedPeerName = null,
                             status = "Disconnected"
                         )
                     }
@@ -118,6 +152,8 @@ class WiFiDirectController(private val context: Context) {
     }
 
     fun register() {
+        P2pLog.d("WFD", "register receiver")
+
         val filter = IntentFilter().apply {
             addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
             addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
@@ -127,6 +163,7 @@ class WiFiDirectController(private val context: Context) {
     }
 
     fun unregister() {
+        P2pLog.d("WFD", "unregister receiver")
         runCatching { context.unregisterReceiver(receiver) }
     }
 
@@ -135,9 +172,23 @@ class WiFiDirectController(private val context: Context) {
         val current = _state.value
         if (!current.enabled) {
             _state.value = current.copy(status = "Wi-Fi Direct выключен")
+            P2pLog.d("WFD", "discover skipped: disabled")
             return
         }
-        if (current.discovering) return
+        if (current.discovering) {
+            P2pLog.d("WFD", "discover skipped: already discovering")
+            return
+        }
+        if (current.connecting) {
+            P2pLog.d("WFD", "discover skipped: connecting in progress")
+            return
+        }
+        if (current.connected) {
+            P2pLog.d("WFD", "discover skipped: already connected")
+            return
+        }
+
+        P2pLog.d("WFD", "discover requested")
 
         _state.value = current.copy(
             discovering = true,
@@ -146,6 +197,7 @@ class WiFiDirectController(private val context: Context) {
 
         manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
+                P2pLog.d("WFD", "discover success")
                 _state.value = _state.value.copy(
                     discovering = true,
                     status = "Поиск запущен"
@@ -153,6 +205,8 @@ class WiFiDirectController(private val context: Context) {
             }
 
             override fun onFailure(reason: Int) {
+                lastFailureReason = reason
+                P2pLog.d("WFD", "discover failure: $reason")
                 _state.value = _state.value.copy(
                     discovering = false,
                     status = "Ошибка поиска: $reason"
@@ -167,22 +221,38 @@ class WiFiDirectController(private val context: Context) {
     ])
     fun connect(deviceAddress: String) {
         val current = _state.value
-        if (current.connected || current.connecting) return
+        if (current.connected || current.connecting) {
+            P2pLog.d(
+                "WFD",
+                "connect skipped: connected=${current.connected}, connecting=${current.connecting}"
+            )
+            return
+        }
 
-        val peer = current.peers.firstOrNull { it.address == deviceAddress } ?: return
+        val peer = current.peers.firstOrNull { it.address == deviceAddress } ?: run {
+            P2pLog.d("WFD", "connect skipped: peer not found for $deviceAddress")
+            return
+        }
+
+        lastRequestedPeerName = peer.name
+        connectRequestedAtMs = System.currentTimeMillis()
 
         val config = WifiP2pConfig().apply {
             this.deviceAddress = peer.address
             wps.setup = WpsInfo.PBC
         }
 
+        P2pLog.d("WFD", "connect requested -> ${peer.name} (${peer.address})")
+
         _state.value = current.copy(
             connecting = true,
+            discovering = false,
             status = "Подключение к ${peer.name}..."
         )
 
         manager.connect(channel, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
+                P2pLog.d("WFD", "connect success callback -> ${peer.name}")
                 _state.value = _state.value.copy(
                     connecting = true,
                     status = "Запрос на подключение отправлен"
@@ -190,10 +260,60 @@ class WiFiDirectController(private val context: Context) {
             }
 
             override fun onFailure(reason: Int) {
+                lastFailureReason = reason
+                P2pLog.d("WFD", "connect failure: $reason -> ${peer.name}")
+                connectRequestedAtMs = 0L
                 _state.value = _state.value.copy(
                     connecting = false,
                     status = "Ошибка подключения: $reason"
                 )
+            }
+        })
+    }
+
+    fun isConnectionAttemptTimedOut(timeoutMs: Long): Boolean {
+        val current = _state.value
+        if (!current.connecting || current.connected) return false
+        if (connectRequestedAtMs == 0L) return false
+        return System.currentTimeMillis() - connectRequestedAtMs > timeoutMs
+    }
+
+    @RequiresPermission(allOf = [
+        android.Manifest.permission.ACCESS_FINE_LOCATION,
+        android.Manifest.permission.NEARBY_WIFI_DEVICES
+    ])
+    fun resetStuckConnectionAttempt() {
+        P2pLog.d("WFD", "resetStuckConnectionAttempt()")
+
+        connectRequestedAtMs = 0L
+
+        _state.value = _state.value.copy(
+            connecting = false,
+            connected = false,
+            discovering = false,
+            isGroupOwner = false,
+            groupOwnerAddress = null,
+            connectedPeerName = null,
+            status = "Сброс зависшего подключения"
+        )
+
+        manager.cancelConnect(channel, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                P2pLog.d("WFD", "cancelConnect success")
+            }
+
+            override fun onFailure(reason: Int) {
+                P2pLog.d("WFD", "cancelConnect failure: $reason")
+            }
+        })
+
+        manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                P2pLog.d("WFD", "removeGroup success after timeout reset")
+            }
+
+            override fun onFailure(reason: Int) {
+                P2pLog.d("WFD", "removeGroup failure after timeout reset: $reason")
             }
         })
     }
@@ -203,25 +323,35 @@ class WiFiDirectController(private val context: Context) {
         android.Manifest.permission.NEARBY_WIFI_DEVICES
     ])
     fun disconnect() {
+        P2pLog.d("WFD", "disconnect/removeGroup")
+
+        connectRequestedAtMs = 0L
+
         manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
+                P2pLog.d("WFD", "removeGroup success")
                 _state.value = _state.value.copy(
                     connected = false,
                     connecting = false,
                     discovering = false,
                     isGroupOwner = false,
                     groupOwnerAddress = null,
+                    connectedPeerName = null,
                     status = "Группа удалена"
                 )
             }
 
             override fun onFailure(reason: Int) {
+                P2pLog.d("WFD", "removeGroup failure: $reason")
                 _state.value = _state.value.copy(
+                    connecting = false,
                     status = "Ошибка removeGroup: $reason"
                 )
             }
         })
     }
+
+    fun lastFailureWasBusy(): Boolean = lastFailureReason == 2
 
     private fun shouldUseAsPeer(device: WifiP2pDevice): Boolean {
         val name = (device.deviceName ?: "").lowercase(Locale.ROOT)
@@ -232,12 +362,10 @@ class WiFiDirectController(private val context: Context) {
                     "android tv" in name ||
                     "smart tv" in name ||
                     "bravia" in name ||
-                    "samsung" in name ||
-                    "lg" in name ||
                     "philips" in name ||
-                    "mi tv" in name ||
                     "hisense" in name ||
-                    "tcl" in name
+                    "tcl" in name ||
+                    "mi tv" in name
 
         val looksLikeTvByType =
             "television" in type ||
