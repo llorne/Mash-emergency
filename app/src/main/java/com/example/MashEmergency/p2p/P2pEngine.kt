@@ -37,6 +37,7 @@ class P2pEngine(
 
     // timing
     private var burstModeUntil = 0L
+    private var lastDiscoverAt = 0L
     private var lastConnectAt = 0L
     private var lastSyncAt = 0L
     private var lastBusyUntil = 0L
@@ -47,18 +48,20 @@ class P2pEngine(
     private var currentTargetPeerAddress: String? = null
 
     // intervals
+    private val passiveDiscoverIntervalMs = 15_000L
+    private val activeDiscoverIntervalMs = 4_000L
     private val activeConnectCooldownMs = 8_000L
     private val syncCooldownMs = 5_000L
     private val connectTimeoutMs = 12_000L
 
-    // после BUSY ждём дольше и с джиттером, чтобы узлы не били одновременно
+    // after BUSY wait longer with jitter
     private val busyBackoffBaseMs = 10_000L
     private val busyBackoffJitterMs = 6_000L
 
-    // если получили новую тревогу — быстро выходим из текущей группы
+    // after receiving a NEW alert, leave current group quickly
     private val fastDisconnectAfterReceiveMs = 1_000L
 
-    // если просто обменялись без новой тревоги — можно подержать чуть дольше
+    // normal hold after sync with no new alert
     private val normalPostSyncHoldMs = 8_000L
 
     private val disconnectCooldownMs = 4_000L
@@ -72,6 +75,10 @@ class P2pEngine(
         onStatusChanged("P2P engine started")
 
         loopJob = scope.launch {
+            // небольшой стартовый автопоиск
+            runCatching { controller.discover() }
+                .onFailure { P2pLog.e("ENGINE", "initial discover failed", it) }
+
             while (running) {
                 try {
                     tick()
@@ -113,7 +120,7 @@ class P2pEngine(
         val state = controller.state.value
         val now = System.currentTimeMillis()
 
-        // 1) таймаут зависшего connect
+        // 1) timeout for stuck connect
         if (controller.isConnectionAttemptTimedOut(connectTimeoutMs)) {
             P2pLog.d("ENGINE", "connection attempt timed out -> reset")
             runCatching { controller.resetStuckConnectionAttempt() }
@@ -124,19 +131,19 @@ class P2pEngine(
             return
         }
 
-        // 2) BUSY backoff
+        // 2) busy backoff
         if (now < lastBusyUntil) {
             P2pLog.d("ENGINE", "busy backoff active until=$lastBusyUntil")
             return
         }
 
-        // 3) consume BUSY один раз и сбрасываем его
+        // consume BUSY once
         if (controller.consumeBusyFailure()) {
             setBusyBackoff(now, "consumeBusyFailure")
             return
         }
 
-        // 4) если уже connected — занимаемся sync
+        // 3) connected -> sync
         if (state.connected) {
             if (state.isGroupOwner) {
                 maybeRunGoServer(state)
@@ -146,25 +153,42 @@ class P2pEngine(
             return
         }
 
-        // 5) если connect ещё идёт — ждём
+        // 4) if connect still in progress -> wait
         if (state.connecting) {
             P2pLog.d("ENGINE", "tick: waiting for connect to finish")
             return
         }
 
-        // 6) пассивный узел сам ничего не инициирует
+        // 5) passive mode: still do rare discover automatically
         if (!hasPendingRelay) {
-            P2pLog.d("ENGINE", "passive mode: peers visible, but no pending relay")
+            if (now - lastDiscoverAt >= passiveDiscoverIntervalMs) {
+                lastDiscoverAt = now
+                P2pLog.d("ENGINE", "passive auto-discover()")
+                runCatching { controller.discover() }
+                    .onFailure { P2pLog.e("ENGINE", "passive discover failed", it) }
+            } else {
+                P2pLog.d("ENGINE", "passive mode: waiting next discover window")
+            }
             return
         }
 
-        // 7) активный узел работает только если peers уже видны
+        // 6) active relay: keep searching more aggressively
         if (state.peers.isEmpty()) {
-            P2pLog.d("ENGINE", "active relay, but peers list is empty")
+            if (now - lastDiscoverAt >= activeDiscoverIntervalMs) {
+                lastDiscoverAt = now
+                P2pLog.d("ENGINE", "active relay: peers empty -> discover()")
+                runCatching { controller.discover() }
+                    .onFailure {
+                        P2pLog.e("ENGINE", "discover failed", it)
+                        onStatusChanged("Wi-Fi Direct discover error: ${it.message}")
+                    }
+            } else {
+                P2pLog.d("ENGINE", "active relay: peers empty, waiting next discover window")
+            }
             return
         }
 
-        // 8) cooldown после connect/disconnect
+        // 7) connect/disconnect cooldowns
         if (now - lastConnectAt < activeConnectCooldownMs) {
             P2pLog.d("ENGINE", "connect cooldown active")
             return
@@ -175,7 +199,7 @@ class P2pEngine(
             return
         }
 
-        // 9) выбираем peer и коннектимся
+        // 8) choose peer and connect
         val peer = chooseNextPeer(state) ?: run {
             P2pLog.d("ENGINE", "no peer selected")
             return

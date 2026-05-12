@@ -30,7 +30,7 @@ data class P2pUiState(
     val isGroupOwner: Boolean = false,
     val groupOwnerAddress: InetAddress? = null,
     val connectedPeerName: String? = null,
-    val status: String = "Idle",
+    val status: String = "Wi-Fi Direct idle",
     val discovering: Boolean = false,
     val connecting: Boolean = false
 )
@@ -40,7 +40,7 @@ class WiFiDirectController(private val context: Context) {
     private val manager = context.getSystemService(Context.WIFI_P2P_SERVICE) as WifiP2pManager
     private val channel = manager.initialize(context, context.mainLooper, null)
 
-    private val _state = MutableStateFlow(P2pUiState(status = "Wi-Fi Direct idle"))
+    private val _state = MutableStateFlow(P2pUiState())
     val state: StateFlow<P2pUiState> = _state
 
     private var lastRequestedPeerName: String? = null
@@ -59,14 +59,19 @@ class WiFiDirectController(private val context: Context) {
 
         P2pLog.d("WFD", "peers changed: ${list.joinToString { it.name }}")
 
-        _state.value = _state.value.copy(
+        val current = _state.value
+        val statusText = when {
+            current.connected -> current.status
+            current.connecting -> current.status
+            current.discovering && list.isEmpty() -> "Поиск устройств..."
+            list.isEmpty() -> "Устройства пока не обнаружены"
+            else -> "Найдено подходящих устройств: ${list.size}"
+        }
+
+        _state.value = current.copy(
             peers = list,
             discovering = false,
-            status = if (list.isEmpty()) {
-                "Подходящие устройства не найдены"
-            } else {
-                "Найдено подходящих устройств: ${list.size}"
-            }
+            status = statusText
         )
     }
 
@@ -83,6 +88,7 @@ class WiFiDirectController(private val context: Context) {
             _state.value = _state.value.copy(
                 connected = true,
                 connecting = false,
+                discovering = false,
                 isGroupOwner = info.isGroupOwner,
                 groupOwnerAddress = info.groupOwnerAddress,
                 connectedPeerName = lastRequestedPeerName,
@@ -98,7 +104,7 @@ class WiFiDirectController(private val context: Context) {
                 isGroupOwner = false,
                 groupOwnerAddress = null,
                 connectedPeerName = null,
-                status = "Disconnected"
+                status = "Ожидание соединения"
             )
         }
     }
@@ -143,7 +149,11 @@ class WiFiDirectController(private val context: Context) {
                             isGroupOwner = false,
                             groupOwnerAddress = null,
                             connectedPeerName = null,
-                            status = "Disconnected"
+                            status = if (_state.value.peers.isEmpty()) {
+                                "Ожидание обнаружения устройств"
+                            } else {
+                                "Соединение разорвано"
+                            }
                         )
                     }
                 }
@@ -200,7 +210,7 @@ class WiFiDirectController(private val context: Context) {
                 P2pLog.d("WFD", "discover success")
                 _state.value = _state.value.copy(
                     discovering = true,
-                    status = "Поиск запущен"
+                    status = "Поиск устройств..."
                 )
             }
 
@@ -209,7 +219,7 @@ class WiFiDirectController(private val context: Context) {
                 P2pLog.d("WFD", "discover failure: $reason")
                 _state.value = _state.value.copy(
                     discovering = false,
-                    status = "Ошибка поиска: $reason"
+                    status = if (reason == 2) "Wi-Fi Direct занят, повтор позже" else "Ошибка поиска: $reason"
                 )
             }
         })
@@ -265,7 +275,7 @@ class WiFiDirectController(private val context: Context) {
                 connectRequestedAtMs = 0L
                 _state.value = _state.value.copy(
                     connecting = false,
-                    status = "Ошибка подключения: $reason"
+                    status = if (reason == 2) "Подсистема занята, повтор позже" else "Ошибка подключения: $reason"
                 )
             }
         })
