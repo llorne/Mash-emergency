@@ -50,12 +50,14 @@ import com.example.MashEmergency.ui.AddressDetailsDialog
 import com.example.MashEmergency.ui.AdminAlertTypePanel
 import com.example.MashEmergency.ui.AdminStatsMapDialog
 import com.example.MashEmergency.ui.AdminTargetScopePanel
+import com.example.MashEmergency.ui.NearbyHelpRequestsPanel
 import com.example.MashEmergency.ui.PickBuildingDialog
 import com.example.MashEmergency.ui.QuickResponsePanel
 import com.example.MashEmergency.ui.alertTargetScopes
 import com.example.MashEmergency.ui.toAlertTypeLabel
 import com.example.MashEmergency.ui.toResponseLabel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -169,6 +171,14 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         }
     }
 
+    LaunchedEffect(latestAlertState?.messageId) {
+        if (latestAlertState == null) return@LaunchedEffect
+        while (true) {
+            delay(2000)
+            responseRevision++
+        }
+    }
+
     if (showAddressDetailsDialog) {
         AddressDetailsDialog(
             initial = addressDetails,
@@ -261,6 +271,10 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
             else -> selectedResponseType?.toResponseLabel().orEmpty()
         }
         val canConfirmResponse = selectedResponseType != null && selectedMessage.isNotBlank()
+        val nearbyHelpRequests = remember(alert.messageId, responseRevision) {
+            responseStore.forAlert(alert.messageId)
+                .filter { it.responseType == AlertResponseType.NEED_HELP }
+        }
 
         AlertDialog(
             onDismissRequest = { },
@@ -269,6 +283,8 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("${alert.text}\n\n${alert.address}")
                     Text("Тип: ${alert.alertType.toAlertTypeLabel(alert.customTypeLabel)}")
+
+                    NearbyHelpRequestsPanel(requests = nearbyHelpRequests)
 
                     QuickResponsePanel(
                         selectedType = selectedResponseType,
@@ -487,8 +503,16 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
             Text("Сообщений в сессии: ${ts.transferredCount}")
         }
 
-        val responses = remember(activeAlert?.messageId, responseRevision) {
-            activeAlert?.messageId?.let { responseStore.forAlert(it) } ?: emptyList()
+        val currentAlert = latestAlertState
+        val responses = remember(currentAlert?.messageId, responseRevision) {
+            currentAlert?.messageId?.let { responseStore.forAlert(it) } ?: emptyList()
+        }
+        val helpRequests = remember(currentAlert?.messageId, responseRevision) {
+            responses.filter { it.responseType == AlertResponseType.NEED_HELP }
+        }
+
+        if (currentAlert != null && !isAdmin) {
+            NearbyHelpRequestsPanel(requests = helpRequests)
         }
 
         if (responses.isNotEmpty()) {
