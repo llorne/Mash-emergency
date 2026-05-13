@@ -19,7 +19,7 @@ fun AppNavHost(
 
         composable("bootstrap") {
             LaunchedEffect(Unit) {
-                val savedAddress = dataStoreHelper.getAddress().first()
+                val savedAddress = dataStoreHelper.getAddress.first()
 
                 val target = if (savedAddress.isNotBlank()) {
                     "main"

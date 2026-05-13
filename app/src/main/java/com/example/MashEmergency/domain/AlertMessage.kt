@@ -1,14 +1,17 @@
 package com.example.MashEmergency.domain
 
 data class AlertMessage(
-    val messageId: String,     // UUID
+    val messageId: String,
     val timestampUtc: Long,
-    val type: String,          // FIRE / GAS / TEST ...
+    val type: String,
     val text: String,
     val address: String,
     val senderDeviceId: String,
-    val status: String = "ACTIVE", // ACTIVE / CONFIRMED / CLOSED
-    val hopCount: Int = 0,
-    val ttlSeconds: Long = 3600,
-    val createdAtUtc: Long = System.currentTimeMillis()
+
+    val alertType: AlertType = AlertType.TEST,
+    val customTypeLabel: String? = null,
+    val lat: Double? = null,
+    val lon: Double? = null,
+    val buildingId: String? = null,
+    val updatedAtUtc: Long = timestampUtc
 )

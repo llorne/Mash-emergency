@@ -14,8 +14,21 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
-val yandexMapkitKey = (project.findProperty("YANDEX_MAPKIT_KEY") as String? ?: "d632b0dd-9e58-4c98-bc88-a634adb61dfd").trim()
-val yandexGeocoderKey = (project.findProperty("YANDEX_GEOCODER_KEY") as String? ?: "e5a26a87-3a8e-4606-9daf-d8dbe1618366").trim()
+fun configValue(name: String, defaultValue: String = ""): String {
+    return (project.findProperty(name) as String?)
+        ?: localProps.getProperty(name)
+        ?: providers.environmentVariable(name).orNull
+        ?: defaultValue
+}
+
+fun String.asBuildConfigString(): String {
+    return "\"" + replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+}
+
+val yandexMapkitKey = configValue("YANDEX_MAPKIT_KEY").trim()
+val yandexGeocoderKey = configValue("YANDEX_GEOCODER_KEY").trim()
+val backendBaseUrl = configValue("BACKEND_BASE_URL", "http://10.0.2.2:8080").trim()
+
 android {
     namespace = "com.example.MashEmergency"
     compileSdk = 36
@@ -28,8 +41,9 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        buildConfigField("String", "YANDEX_GEOCODER_KEY", "\"$yandexGeocoderKey\"")
-        buildConfigField("String", "YANDEX_MAPKIT_KEY", "\"$yandexMapkitKey\"")
+        buildConfigField("String", "YANDEX_GEOCODER_KEY", yandexGeocoderKey.asBuildConfigString())
+        buildConfigField("String", "YANDEX_MAPKIT_KEY", yandexMapkitKey.asBuildConfigString())
+        buildConfigField("String", "BACKEND_BASE_URL", backendBaseUrl.asBuildConfigString())
 
     }
 

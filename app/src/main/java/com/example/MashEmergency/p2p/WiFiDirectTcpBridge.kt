@@ -16,8 +16,8 @@ object WiFiDirectTcpBridge {
 
     suspend fun syncAsGo(
         serverSession: P2pSession,
-        serverAcceptWindowMs: Long = 8_000L,
-        acceptIdleTimeoutMs: Int = 2_500
+        serverAcceptWindowMs: Long = 12_000L,
+        acceptIdleTimeoutMs: Int = 6_000
     ) = withContext(Dispatchers.IO) {
         coroutineScope {
             ServerSocket(PORT).use { ss ->

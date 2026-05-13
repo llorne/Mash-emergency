@@ -7,14 +7,15 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.navigation.compose.rememberNavController
 import com.example.MashEmergency.ui.theme.MashEmergencyTheme
+import com.yandex.mapkit.MapKitFactory
 
 
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        com.yandex.mapkit.MapKitFactory.setApiKey("d632b0dd-9e58-4c98-bc88-a634adb61dfd")
-        com.yandex.mapkit.MapKitFactory.initialize(this)
+        MapKitFactory.setApiKey(BuildConfig.YANDEX_MAPKIT_KEY)
+        MapKitFactory.initialize(this)
 
         val dataStoreHelper = DataStoreHelper(applicationContext)
 
@@ -30,11 +31,11 @@ class MainActivity : ComponentActivity() {
     }
     override fun onStart() {
         super.onStart()
-        com.yandex.mapkit.MapKitFactory.getInstance().onStart()
+        MapKitFactory.getInstance().onStart()
     }
 
     override fun onStop() {
-        com.yandex.mapkit.MapKitFactory.getInstance().onStop()
+        MapKitFactory.getInstance().onStop()
         super.onStop()
     }
 }

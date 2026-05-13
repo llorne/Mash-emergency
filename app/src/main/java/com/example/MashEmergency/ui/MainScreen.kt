@@ -1,22 +1,51 @@
 package com.example.MashEmergency
-import com.example.MashEmergency.p2p.PeerUi
+
 import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.Divider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.example.MashEmergency.data.AlertApiClient
+import com.example.MashEmergency.data.AlertResponseStore
+import com.example.MashEmergency.domain.AddressDetails
 import com.example.MashEmergency.domain.AlertMessage
+import com.example.MashEmergency.domain.AlertResponseType
+import com.example.MashEmergency.domain.AlertType
+import com.example.MashEmergency.domain.buildAlertResponse
 import com.example.MashEmergency.p2p.MeshForegroundService
+import com.example.MashEmergency.p2p.P2pLog
+import com.example.MashEmergency.p2p.PeerUi
 import com.example.MashEmergency.p2p.TransferStatus
+import com.example.MashEmergency.ui.AddressDetailsDialog
 import com.example.MashEmergency.ui.PickBuildingDialog
+import com.example.MashEmergency.ui.QuickResponsePanel
+import com.example.MashEmergency.ui.toResponseLabel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -28,54 +57,91 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    val responseStore = remember { AlertResponseStore(context) }
+
     var address by remember { mutableStateOf("") }
     var role by remember { mutableStateOf("user") }
+    var addressDetails by remember { mutableStateOf(AddressDetails()) }
+
     val isAdmin = role == "admin"
 
     var localStatus by remember { mutableStateOf("Готов") }
     var showPickDialog by remember { mutableStateOf(false) }
+    var showAddressDetailsDialog by remember { mutableStateOf(false) }
     var lastShownAlertId by remember { mutableStateOf<String?>(null) }
     var activeAlert by remember { mutableStateOf<AlertMessage?>(null) }
+    var responseRevision by remember { mutableStateOf(0) }
 
     val serviceStatus by MeshForegroundService.serviceStatus.collectAsState()
     val serviceTransferStatus by MeshForegroundService.latestTransferStatus.collectAsState()
     val latestAlertState by MeshForegroundService.latestAlertState.collectAsState()
     val meshUiState by MeshForegroundService.meshUiState.collectAsState()
 
-    val permLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { }
-
-    fun requestRuntimePerms() {
-        val perms = buildList {
+    fun requiredMeshPermissions(): List<String> {
+        return buildList {
             add(Manifest.permission.ACCESS_FINE_LOCATION)
             if (Build.VERSION.SDK_INT >= 33) {
                 add(Manifest.permission.NEARBY_WIFI_DEVICES)
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }
-        }.toTypedArray()
-
-        permLauncher.launch(perms)
+        }
     }
 
-    val isEmulator = Build.FINGERPRINT.contains("generic", ignoreCase = true) ||
-            Build.MODEL.contains("Emulator", ignoreCase = true) ||
-            Build.MODEL.contains("Android SDK built for x86", ignoreCase = true)
-
-    val baseUrl = if (isEmulator) {
-        "http://10.0.2.2:8080"
-    } else {
-        "http://192.168.1.228:8080"
+    fun hasMeshPermissions(): Boolean {
+        return requiredMeshPermissions().all { permission ->
+            ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+        }
     }
 
-    val api = remember { AlertApiClient(baseUrl) }
+    val permLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        if (hasMeshPermissions()) {
+            MeshForegroundService.start(context)
+            localStatus = "Mesh service started"
+        } else {
+            MeshForegroundService.serviceStatus.value = "Mesh permissions denied"
+            localStatus = "Mesh service not started: permissions denied"
+        }
+    }
+
+    fun startMeshServiceIfPermitted(): Boolean {
+        if (!hasMeshPermissions()) {
+            MeshForegroundService.serviceStatus.value = "Mesh permissions required"
+            localStatus = "Mesh service needs permissions"
+            return false
+        }
+
+        MeshForegroundService.start(context)
+        localStatus = "Mesh service started"
+        return true
+    }
+
+    fun requestRuntimePerms() {
+        val missing = requiredMeshPermissions().filter { permission ->
+            ContextCompat.checkSelfPermission(context, permission) != PackageManager.PERMISSION_GRANTED
+        }
+
+        if (missing.isEmpty()) {
+            startMeshServiceIfPermitted()
+        } else {
+            localStatus = "Requesting mesh permissions"
+            permLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    val api = remember { AlertApiClient(BuildConfig.BACKEND_BASE_URL) }
 
     LaunchedEffect(Unit) {
-        address = dataStoreHelper.getAddress().first()
+        address = dataStoreHelper.getAddress.first()
         role = dataStoreHelper.getRole.first()
+        addressDetails = dataStoreHelper.getAddressDetails().first()
 
-        requestRuntimePerms()
-        MeshForegroundService.start(context)
+        responseStore.loadFromDisk()
+
+        if (!startMeshServiceIfPermitted()) {
+            requestRuntimePerms()
+        }
     }
 
     LaunchedEffect(latestAlertState?.messageId) {
@@ -87,20 +153,17 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         }
     }
 
-    activeAlert?.let { alert ->
-        AlertDialog(
-            onDismissRequest = { },
-            title = { Text("Получена тревога") },
-            text = { Text("${alert.text}\n\n${alert.address}") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        MeshForegroundService.stopAlarm(context)
-                        activeAlert = null
-                        localStatus = "Тревога подтверждена"
-                    }
-                ) {
-                    Text("ОК")
+    if (showAddressDetailsDialog) {
+        AddressDetailsDialog(
+            initial = addressDetails,
+            onDismiss = { showAddressDetailsDialog = false },
+            onSave = { details ->
+                showAddressDetailsDialog = false
+                addressDetails = details
+
+                scope.launch {
+                    dataStoreHelper.saveAddressDetails(details)
+                    localStatus = "Уточнение адреса сохранено"
                 }
             }
         )
@@ -117,16 +180,26 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                 val alertLocal = AlertMessage(
                     messageId = UUID.randomUUID().toString(),
                     timestampUtc = System.currentTimeMillis(),
-                    type = "TEST",
-                    text = "Тестовая тревога",
+                    type = "ALERT",
+                    text = "Тревога",
                     address = fullAddress,
-                    senderDeviceId = "device-A"
+                    senderDeviceId = "device-${Build.MODEL}",
+                    alertType = AlertType.TEST,
+                    customTypeLabel = null,
+                    lat = picked.lat,
+                    lon = picked.lon,
+                    buildingId = picked.addressText,
+                    updatedAtUtc = System.currentTimeMillis()
                 )
 
                 localStatus = "Отправка тревоги на сервер..."
+
                 scope.launch {
                     try {
-                        val published = withContext(Dispatchers.IO) { api.publishAlert(alertLocal) }
+                        val published = withContext(Dispatchers.IO) {
+                            api.publishAlert(alertLocal)
+                        }
+
                         localStatus = if (published != null) {
                             "Тревога отправлена: ${published.messageId.take(8)}"
                         } else {
@@ -135,6 +208,79 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                     } catch (e: Exception) {
                         localStatus = "Сервер недоступен: ${e.javaClass.simpleName}"
                     }
+                }
+            }
+        )
+    }
+
+    activeAlert?.let { alert ->
+        var selectedResponseType by remember(alert.messageId) {
+            mutableStateOf<AlertResponseType?>(null)
+        }
+        var customResponseMessage by remember(alert.messageId) {
+            mutableStateOf("")
+        }
+
+        val selectedMessage = when (selectedResponseType) {
+            null -> ""
+            AlertResponseType.CUSTOM_MESSAGE -> customResponseMessage.trim()
+            else -> selectedResponseType?.toResponseLabel().orEmpty()
+        }
+        val canConfirmResponse = selectedResponseType != null && selectedMessage.isNotBlank()
+
+        AlertDialog(
+            onDismissRequest = { },
+            title = { Text("Получена тревога") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("${alert.text}\n\n${alert.address}")
+
+                    QuickResponsePanel(
+                        selectedType = selectedResponseType,
+                        customMessage = customResponseMessage,
+                        onSelectedTypeChange = { selectedResponseType = it },
+                        onCustomMessageChange = { customResponseMessage = it }
+                    )
+
+                    OutlinedButton(
+                        onClick = { showAddressDetailsDialog = true },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Уточнить адрес")
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = canConfirmResponse,
+                    onClick = {
+                        val type = selectedResponseType ?: return@Button
+                        val deviceId = "device-${Build.MODEL}"
+                        val response = buildAlertResponse(
+                            alertId = alert.messageId,
+                            deviceId = deviceId,
+                            type = type,
+                            message = selectedMessage,
+                            addressDetails = addressDetails
+                        )
+                        val existing = responseStore.getById(response.responseId)
+
+                        responseStore.upsert(response)
+                        P2pLog.d(
+                            "UI_RESPONSE",
+                            "saved id=${response.responseId.take(8)} alert=${response.alertId.take(8)} type=${response.responseType} existed=${existing != null} message=${response.message.take(40)}"
+                        )
+                        responseRevision++
+                        MeshForegroundService.stopAlarm(context)
+                        activeAlert = null
+                        localStatus = if (existing == null || type == AlertResponseType.CUSTOM_MESSAGE) {
+                            "Ответ отправлен: ${type.name}"
+                        } else {
+                            "Ответ обновлён без дубля: ${type.name}"
+                        }
+                    }
+                ) {
+                    Text("ОК")
                 }
             }
         )
@@ -151,6 +297,28 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         Text(if (address.isBlank()) "не задан" else address)
 
         Text("Роль: ${if (isAdmin) "Админ" else "Пользователь"}")
+
+        Text(
+            "Уточнение адреса: " +
+                    buildString {
+                        append(
+                            listOf(
+                                addressDetails.entrance.takeIf { it.isNotBlank() }?.let { "подъезд $it" },
+                                addressDetails.floor.takeIf { it.isNotBlank() }?.let { "этаж $it" },
+                                addressDetails.apartment.takeIf { it.isNotBlank() }?.let { "кв. $it" },
+                                addressDetails.comment.takeIf { it.isNotBlank() }
+                            ).filterNotNull().joinToString(", ")
+                        )
+                        if (isBlank()) append("не задано")
+                    }
+        )
+
+        OutlinedButton(
+            onClick = { showAddressDetailsDialog = true },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Уточнить адрес")
+        }
 
         Divider()
 
@@ -191,6 +359,7 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
             ) {
                 Text("Mesh-сервис", style = MaterialTheme.typography.titleMedium)
                 Text(serviceStatus)
+
                 OutlinedButton(
                     onClick = { requestRuntimePerms() },
                     modifier = Modifier.fillMaxWidth()
@@ -198,27 +367,29 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                     Text("Запросить разрешения")
                 }
             }
-            Card(Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text("Wi-Fi Direct", style = MaterialTheme.typography.titleMedium)
-                    Text("Статус: ${meshUiState.status}")
-                    Text("Connected: ${meshUiState.connected}")
-                    Text("Connecting: ${meshUiState.connecting}")
-                    Text("GO: ${meshUiState.isGroupOwner}")
-                    Text("GO IP: ${meshUiState.groupOwnerAddress?.hostAddress ?: "—"}")
+        }
 
-                    Divider()
+        Card(Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Wi-Fi Direct", style = MaterialTheme.typography.titleMedium)
+                Text("Статус: ${meshUiState.status}")
+                Text("Connected: ${meshUiState.connected}")
+                Text("Connecting: ${meshUiState.connecting}")
+                Text("GO: ${meshUiState.isGroupOwner}")
+                Text("GO IP: ${meshUiState.groupOwnerAddress?.hostAddress ?: "—"}")
+                Text("Peer: ${meshUiState.connectedPeerName ?: "—"}")
 
-                    Text("Видимые устройства:")
-                    if (meshUiState.peers.isEmpty()) {
-                        Text("— устройств не видно —")
-                    } else {
-                        meshUiState.peers.forEach { peer ->
-                            Text("• ${peer.name} (${peer.address})")
-                        }
+                Divider()
+
+                Text("Видимые устройства:")
+                if (meshUiState.peers.isEmpty()) {
+                    Text("— устройств не видно —")
+                } else {
+                    meshUiState.peers.forEach { peer: PeerUi ->
+                        Text("• ${peer.name} (${peer.address})")
                     }
                 }
             }
@@ -234,6 +405,23 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
             Text("End-to-end задержка: ${ts.endToEndDelayMs} мс")
             Text("Длительность Wi-Fi Direct sync: ${ts.syncDurationMs} мс")
             Text("Сообщений в сессии: ${ts.transferredCount}")
+        }
+
+        val responses = remember(activeAlert?.messageId, responseRevision) {
+            activeAlert?.messageId?.let { responseStore.forAlert(it) } ?: emptyList()
+        }
+
+        if (responses.isNotEmpty()) {
+            Divider()
+            Text("Ответы по текущей тревоге", style = MaterialTheme.typography.titleMedium)
+            responses.forEach { response ->
+                Text(
+                    "• ${response.responseType.name}: ${response.message.ifBlank { "без текста" }} | " +
+                            "подъезд ${response.addressDetails.entrance.ifBlank { "—" }}, " +
+                            "этаж ${response.addressDetails.floor.ifBlank { "—" }}, " +
+                            "кв. ${response.addressDetails.apartment.ifBlank { "—" }}"
+                )
+            }
         }
 
         Divider()

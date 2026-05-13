@@ -1,6 +1,8 @@
 package com.example.MashEmergency.data
 
 import com.example.MashEmergency.domain.AlertMessage
+import com.example.MashEmergency.domain.AlertResponse
+import com.example.MashEmergency.domain.AlertType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -20,6 +22,12 @@ class AlertApiClient(
             .put("text", alert.text)
             .put("address", alert.address)
             .put("senderDeviceId", alert.senderDeviceId)
+            .put("alertType", alert.alertType.name)
+            .put("customTypeLabel", alert.customTypeLabel)
+            .put("lat", alert.lat)
+            .put("lon", alert.lon)
+            .put("buildingId", alert.buildingId)
+            .put("updatedAtUtc", alert.updatedAtUtc)
 
         val req = Request.Builder()
             .url("$baseUrl/alerts")
@@ -30,15 +38,7 @@ class AlertApiClient(
             if (!resp.isSuccessful) return null
             val body = resp.body?.string() ?: return null
             val o = JSONObject(body)
-            return AlertMessage(
-                messageId = o.getString("messageId"),
-                timestampUtc = o.getLong("timestampUtc"),
-                type = o.getString("type"),
-                text = o.getString("text"),
-                address = o.getString("address"),
-                senderDeviceId = o.getString("senderDeviceId"),
-                status = o.optString("status", "ACTIVE")
-            )
+            return o.toAlertMessage()
         }
     }
 
@@ -54,19 +54,47 @@ class AlertApiClient(
 
             val arr = JSONArray(body)
             return (0 until arr.length()).map { i ->
-                val o = arr.getJSONObject(i)
-                AlertMessage(
-                    messageId = o.getString("messageId"),
-                    timestampUtc = o.getLong("timestampUtc"),
-                    type = o.getString("type"),
-                    text = o.getString("text"),
-                    address = o.getString("address"),
-                    senderDeviceId = o.getString("senderDeviceId"),
-                    status = o.optString("status", "ACTIVE")
-                )
+                arr.getJSONObject(i).toAlertMessage()
             }
         }
     }
+
+    fun publishResponses(responses: List<AlertResponse>): Boolean {
+        if (responses.isEmpty()) return true
+
+        val arr = JSONArray()
+        responses.forEach { r ->
+            arr.put(
+                JSONObject()
+                    .put("responseId", r.responseId)
+                    .put("alertId", r.alertId)
+                    .put("deviceId", r.deviceId)
+                    .put("responseType", r.responseType.name)
+                    .put("message", r.message)
+                    .put("timestampUtc", r.timestampUtc)
+                    .put("updatedAtUtc", r.updatedAtUtc)
+                    .put("syncedToServer", true)
+                    .put(
+                        "addressDetails",
+                        JSONObject()
+                            .put("entrance", r.addressDetails.entrance)
+                            .put("floor", r.addressDetails.floor)
+                            .put("apartment", r.addressDetails.apartment)
+                            .put("comment", r.addressDetails.comment)
+                    )
+            )
+        }
+
+        val req = Request.Builder()
+            .url("$baseUrl/alert-responses/bulk")
+            .post(arr.toString().toRequestBody(jsonMedia))
+            .build()
+
+        http.newCall(req).execute().use { resp ->
+            return resp.isSuccessful
+        }
+    }
+
     fun resetAlerts(): Boolean {
         val req = Request.Builder()
             .url("$baseUrl/alerts/reset")
@@ -77,4 +105,25 @@ class AlertApiClient(
             return resp.isSuccessful
         }
     }
+}
+
+private fun JSONObject.toAlertMessage(): AlertMessage {
+    val timestampUtc = getLong("timestampUtc")
+
+    return AlertMessage(
+        messageId = getString("messageId"),
+        timestampUtc = timestampUtc,
+        type = getString("type"),
+        text = getString("text"),
+        address = getString("address"),
+        senderDeviceId = getString("senderDeviceId"),
+        alertType = runCatching {
+            AlertType.valueOf(optString("alertType", AlertType.TEST.name))
+        }.getOrDefault(AlertType.TEST),
+        customTypeLabel = optString("customTypeLabel", "").ifBlank { null },
+        lat = if (has("lat") && !isNull("lat")) getDouble("lat") else null,
+        lon = if (has("lon") && !isNull("lon")) getDouble("lon") else null,
+        buildingId = optString("buildingId", "").ifBlank { null },
+        updatedAtUtc = optLong("updatedAtUtc", timestampUtc)
+    )
 }

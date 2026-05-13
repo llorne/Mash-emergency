@@ -134,11 +134,7 @@ class WiFiDirectController(private val context: Context) {
 
                 WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
                     P2pLog.d("WFD", "WIFI_P2P_PEERS_CHANGED_ACTION")
-                    if (hasP2pPermissions()) {
-                        manager.requestPeers(channel, peerListListener)
-                    } else {
-                        P2pLog.d("WFD", "requestPeers skipped: no permissions")
-                    }
+                    requestPeersSafely("peers-changed")
                 }
 
                 WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
@@ -152,7 +148,7 @@ class WiFiDirectController(private val context: Context) {
                     )
 
                     if (networkInfo?.isConnected == true) {
-                        manager.requestConnectionInfo(channel, connectionInfoListener)
+                        requestConnectionInfoSafely("connection-changed")
                     } else {
                         connectRequestedAtMs = 0L
 
@@ -208,6 +204,47 @@ class WiFiDirectController(private val context: Context) {
             }
 
         return fineLocationGranted && nearbyGranted
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun requestPeersSafely(source: String) {
+        if (!hasP2pPermissions()) {
+            P2pLog.d("WFD", "requestPeers skipped: no permissions ($source)")
+            return
+        }
+
+        runCatching {
+            manager.requestPeers(channel, peerListListener)
+        }.onFailure {
+            P2pLog.e("WFD", "requestPeers failed ($source)", it)
+            if (it is SecurityException) {
+                _state.value = _state.value.copy(
+                    discovering = false,
+                    status = "Wi-Fi Direct permission denied"
+                )
+            }
+        }
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun requestConnectionInfoSafely(source: String) {
+        if (!hasP2pPermissions()) {
+            P2pLog.d("WFD", "requestConnectionInfo skipped: no permissions ($source)")
+            return
+        }
+
+        runCatching {
+            manager.requestConnectionInfo(channel, connectionInfoListener)
+        }.onFailure {
+            P2pLog.e("WFD", "requestConnectionInfo failed ($source)", it)
+            if (it is SecurityException) {
+                _state.value = _state.value.copy(
+                    connecting = false,
+                    connected = false,
+                    status = "Wi-Fi Direct permission denied"
+                )
+            }
+        }
     }
 
     @android.annotation.SuppressLint("MissingPermission")
@@ -273,11 +310,7 @@ class WiFiDirectController(private val context: Context) {
                     status = "Поиск устройств..."
                 )
 
-                runCatching {
-                    manager.requestPeers(channel, peerListListener)
-                }.onFailure {
-                    P2pLog.e("WFD", "requestPeers after discover success failed", it)
-                }
+                requestPeersSafely("discover-success")
                 }
 
             override fun onFailure(reason: Int) {

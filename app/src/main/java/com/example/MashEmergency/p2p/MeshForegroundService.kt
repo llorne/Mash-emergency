@@ -13,9 +13,11 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import com.example.MashEmergency.BuildConfig
 import com.example.MashEmergency.DataStoreHelper
 import com.example.MashEmergency.R
 import com.example.MashEmergency.data.AlertApiClient
+import com.example.MashEmergency.data.AlertResponseStore
 import com.example.MashEmergency.data.AlertStore
 import com.example.MashEmergency.domain.AlertMessage
 import kotlinx.coroutines.CoroutineScope
@@ -25,6 +27,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -35,6 +38,7 @@ class MeshForegroundService : Service() {
 
     private lateinit var dataStoreHelper: DataStoreHelper
     private lateinit var store: AlertStore
+    private lateinit var responseStore: AlertResponseStore
     private lateinit var controller: WiFiDirectController
     private lateinit var engine: P2pEngine
     private lateinit var api: AlertApiClient
@@ -42,25 +46,17 @@ class MeshForegroundService : Service() {
     private var alarmPlayer: MediaPlayer? = null
     private var lastAfter: Long = 0L
     private var pollingStarted = false
+    private var responseSyncStarted = false
 
     override fun onCreate() {
         super.onCreate()
 
         dataStoreHelper = DataStoreHelper(applicationContext)
         store = AlertStore(applicationContext, "alerts_main.db")
+        responseStore = AlertResponseStore(applicationContext)
         controller = WiFiDirectController(applicationContext)
 
-        val isEmulator = Build.FINGERPRINT.contains("generic", ignoreCase = true) ||
-                Build.MODEL.contains("Emulator", ignoreCase = true) ||
-                Build.MODEL.contains("Android SDK built for x86", ignoreCase = true)
-
-        val baseUrl = if (isEmulator) {
-            "http://10.0.2.2:8080"
-        } else {
-            "http://192.168.1.228:8080"
-        }
-
-        api = AlertApiClient(baseUrl)
+        api = AlertApiClient(BuildConfig.BACKEND_BASE_URL)
 
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification("Mesh-сервис запущен"))
@@ -72,10 +68,12 @@ class MeshForegroundService : Service() {
                 meshUiState.value = state
             }
         }
+
         engine = P2pEngine(
             context = applicationContext,
             deviceId = "device-${Build.MODEL}",
             store = store,
+            responseStore = responseStore,
             controller = controller,
             onStatusChanged = { status ->
                 serviceStatus.value = status
@@ -92,7 +90,9 @@ class MeshForegroundService : Service() {
 
         serviceScope.launch {
             store.loadFromDisk()
+            responseStore.loadFromDisk()
             engine.markExistingAlertsAsSeen()
+
             store.all().maxByOrNull { it.timestampUtc }?.let {
                 lastAfter = it.timestampUtc
             }
@@ -100,6 +100,7 @@ class MeshForegroundService : Service() {
             serviceStatus.value = "Сервис инициализирован"
             engine.start()
             startHttpPollingIfNeeded()
+            startResponseSyncIfNeeded()
         }
     }
 
@@ -147,8 +148,8 @@ class MeshForegroundService : Service() {
 
         if (!hasInternetConnection()) {
             P2pLog.d("SERVICE", "HTTP polling skipped: no internet connection")
-            serviceStatus.value = "Нет интернета: HTTP polling отключён"
-            return
+            serviceStatus.value = "Waiting for internet: HTTP polling paused"
+            P2pLog.d("SERVICE", "HTTP polling will keep waiting for internet")
         }
 
         pollingStarted = true
@@ -157,13 +158,13 @@ class MeshForegroundService : Service() {
             while (true) {
                 try {
                     if (!hasInternetConnection()) {
-                        serviceStatus.value = "Интернет пропал: HTTP polling на паузе"
-                        P2pLog.d("SERVICE", "HTTP polling paused: internet lost")
+                        serviceStatus.value = "Waiting for internet: HTTP polling paused"
+                        P2pLog.d("SERVICE", "HTTP polling waiting for internet")
                         delay(5000)
                         continue
                     }
 
-                    val address = dataStoreHelper.getAddress().first().trim()
+                    val address = dataStoreHelper.getAddress.first().trim()
                     val beforeCount = store.all().size
                     val newAlerts = withContext(Dispatchers.IO) { api.fetchAlerts(lastAfter) }
 
@@ -194,6 +195,42 @@ class MeshForegroundService : Service() {
                     val msg = "HTTP polling error: ${e.javaClass.simpleName}: ${e.message}"
                     serviceStatus.value = msg
                     P2pLog.e("SERVICE", msg, e)
+                }
+
+                delay(5000)
+            }
+        }
+    }
+
+    private fun startResponseSyncIfNeeded() {
+        if (responseSyncStarted) return
+        responseSyncStarted = true
+
+        serviceScope.launch {
+            while (true) {
+                try {
+                    if (!hasInternetConnection()) {
+                        delay(5000)
+                        continue
+                    }
+
+                    val unsynced = responseStore.unsynced()
+                    if (unsynced.isNotEmpty()) {
+                        P2pLog.d("SERVICE", "response sync start count=${unsynced.size}")
+
+                        val ok = withContext(Dispatchers.IO) {
+                            api.publishResponses(unsynced)
+                        }
+
+                        if (ok) {
+                            responseStore.markSynced(unsynced.map { it.responseId })
+                            P2pLog.d("SERVICE", "response sync success count=${unsynced.size}")
+                        } else {
+                            P2pLog.d("SERVICE", "response sync failed: server rejected batch")
+                        }
+                    }
+                } catch (e: Exception) {
+                    P2pLog.e("SERVICE", "response sync error", e)
                 }
 
                 delay(5000)
