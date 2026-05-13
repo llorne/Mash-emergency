@@ -34,17 +34,24 @@ import androidx.core.content.ContextCompat
 import com.example.MashEmergency.data.AlertApiClient
 import com.example.MashEmergency.data.AlertResponseStore
 import com.example.MashEmergency.domain.AddressDetails
+import com.example.MashEmergency.domain.AdminBuildingStats
+import com.example.MashEmergency.domain.AdminAlertStats
 import com.example.MashEmergency.domain.AlertMessage
 import com.example.MashEmergency.domain.AlertResponseType
 import com.example.MashEmergency.domain.AlertType
+import com.example.MashEmergency.domain.buildAdminBuildingStats
+import com.example.MashEmergency.domain.buildAdminAlertStats
 import com.example.MashEmergency.domain.buildAlertResponse
 import com.example.MashEmergency.p2p.MeshForegroundService
 import com.example.MashEmergency.p2p.P2pLog
 import com.example.MashEmergency.p2p.PeerUi
 import com.example.MashEmergency.p2p.TransferStatus
 import com.example.MashEmergency.ui.AddressDetailsDialog
+import com.example.MashEmergency.ui.AdminAlertTypePanel
+import com.example.MashEmergency.ui.AdminStatsMapDialog
 import com.example.MashEmergency.ui.PickBuildingDialog
 import com.example.MashEmergency.ui.QuickResponsePanel
+import com.example.MashEmergency.ui.toAlertTypeLabel
 import com.example.MashEmergency.ui.toResponseLabel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -71,6 +78,12 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
     var lastShownAlertId by remember { mutableStateOf<String?>(null) }
     var activeAlert by remember { mutableStateOf<AlertMessage?>(null) }
     var responseRevision by remember { mutableStateOf(0) }
+    var selectedAdminAlertType by remember { mutableStateOf(AlertType.TEST) }
+    var customAdminAlertTypeLabel by remember { mutableStateOf("") }
+    var showAdminStatsDialog by remember { mutableStateOf(false) }
+    var adminStatsLoading by remember { mutableStateOf(false) }
+    var adminStats by remember { mutableStateOf<List<AdminAlertStats>>(emptyList()) }
+    var adminBuildings by remember { mutableStateOf<List<AdminBuildingStats>>(emptyList()) }
 
     val serviceStatus by MeshForegroundService.serviceStatus.collectAsState()
     val serviceTransferStatus by MeshForegroundService.latestTransferStatus.collectAsState()
@@ -169,23 +182,39 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         )
     }
 
+    if (showAdminStatsDialog) {
+        AdminStatsMapDialog(
+            buildings = adminBuildings,
+            onDismiss = { showAdminStatsDialog = false }
+        )
+    }
+
     if (showPickDialog) {
         PickBuildingDialog(
             geocoderKey = BuildConfig.YANDEX_GEOCODER_KEY,
             onDismiss = { showPickDialog = false },
             onConfirmed = { picked ->
+                val customTypeLabel = if (selectedAdminAlertType == AlertType.OTHER) {
+                    customAdminAlertTypeLabel.trim().ifBlank {
+                        localStatus = "Укажите название типа тревоги"
+                        return@PickBuildingDialog
+                    }
+                } else {
+                    null
+                }
                 showPickDialog = false
 
                 val fullAddress = "${picked.addressText} (lat=${picked.lat}, lon=${picked.lon})"
+                val alertTypeLabel = selectedAdminAlertType.toAlertTypeLabel(customTypeLabel)
                 val alertLocal = AlertMessage(
                     messageId = UUID.randomUUID().toString(),
                     timestampUtc = System.currentTimeMillis(),
                     type = "ALERT",
-                    text = "Тревога",
+                    text = "Тревога: $alertTypeLabel",
                     address = fullAddress,
                     senderDeviceId = "device-${Build.MODEL}",
-                    alertType = AlertType.TEST,
-                    customTypeLabel = null,
+                    alertType = selectedAdminAlertType,
+                    customTypeLabel = customTypeLabel,
                     lat = picked.lat,
                     lon = picked.lon,
                     buildingId = picked.addressText,
@@ -234,6 +263,7 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("${alert.text}\n\n${alert.address}")
+                    Text("Тип: ${alert.alertType.toAlertTypeLabel(alert.customTypeLabel)}")
 
                     QuickResponsePanel(
                         selectedType = selectedResponseType,
@@ -323,7 +353,47 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         Divider()
 
         if (isAdmin) {
+            AdminAlertTypePanel(
+                selectedType = selectedAdminAlertType,
+                customTypeLabel = customAdminAlertTypeLabel,
+                onSelectedTypeChange = { selectedAdminAlertType = it },
+                onCustomTypeLabelChange = { customAdminAlertTypeLabel = it }
+            )
+
+            OutlinedButton(
+                enabled = !adminStatsLoading,
+                onClick = {
+                    scope.launch {
+                        adminStatsLoading = true
+                        localStatus = "Загрузка статистики..."
+
+                        val result = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val alerts = api.fetchAlerts(after = 0L)
+                                val responses = api.fetchResponses()
+                                val stats = buildAdminAlertStats(alerts, responses)
+                                stats to buildAdminBuildingStats(stats)
+                            }
+                        }
+
+                        adminStatsLoading = false
+                        result.onSuccess { (stats, buildings) ->
+                            adminStats = stats
+                            adminBuildings = buildings
+                            showAdminStatsDialog = true
+                            localStatus = "Карта статистики: ${buildings.size} домов, ${stats.size} тревог"
+                        }.onFailure { e ->
+                            localStatus = "Ошибка загрузки статистики: ${e.javaClass.simpleName}"
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (adminStatsLoading) "Загрузка статистики..." else "Карта статистики")
+            }
+
             Button(
+                enabled = selectedAdminAlertType != AlertType.OTHER || customAdminAlertTypeLabel.trim().isNotBlank(),
                 onClick = { showPickDialog = true },
                 modifier = Modifier.fillMaxWidth()
             ) {

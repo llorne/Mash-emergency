@@ -2,7 +2,9 @@ package com.example.MashEmergency.data
 
 import com.example.MashEmergency.domain.AlertMessage
 import com.example.MashEmergency.domain.AlertResponse
+import com.example.MashEmergency.domain.AlertResponseType
 import com.example.MashEmergency.domain.AlertType
+import com.example.MashEmergency.domain.AddressDetails
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -95,6 +97,23 @@ class AlertApiClient(
         }
     }
 
+    fun fetchResponses(): List<AlertResponse> {
+        val req = Request.Builder()
+            .url("$baseUrl/alert-responses")
+            .get()
+            .build()
+
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return emptyList()
+            val body = resp.body?.string() ?: return emptyList()
+
+            val arr = JSONArray(body)
+            return (0 until arr.length()).mapNotNull { i ->
+                runCatching { arr.getJSONObject(i).toAlertResponse() }.getOrNull()
+            }
+        }
+    }
+
     fun resetAlerts(): Boolean {
         val req = Request.Builder()
             .url("$baseUrl/alerts/reset")
@@ -125,5 +144,29 @@ private fun JSONObject.toAlertMessage(): AlertMessage {
         lon = if (has("lon") && !isNull("lon")) getDouble("lon") else null,
         buildingId = optString("buildingId", "").ifBlank { null },
         updatedAtUtc = optLong("updatedAtUtc", timestampUtc)
+    )
+}
+
+private fun JSONObject.toAlertResponse(): AlertResponse {
+    val timestampUtc = optLong("timestampUtc", System.currentTimeMillis())
+    val addressObj = optJSONObject("addressDetails") ?: JSONObject()
+
+    return AlertResponse(
+        responseId = getString("responseId"),
+        alertId = getString("alertId"),
+        deviceId = getString("deviceId"),
+        responseType = runCatching {
+            AlertResponseType.valueOf(optString("responseType", AlertResponseType.CUSTOM_MESSAGE.name))
+        }.getOrDefault(AlertResponseType.CUSTOM_MESSAGE),
+        message = optString("message", ""),
+        addressDetails = AddressDetails(
+            entrance = addressObj.optString("entrance", ""),
+            floor = addressObj.optString("floor", ""),
+            apartment = addressObj.optString("apartment", ""),
+            comment = addressObj.optString("comment", "")
+        ),
+        timestampUtc = timestampUtc,
+        updatedAtUtc = optLong("updatedAtUtc", timestampUtc),
+        syncedToServer = optBoolean("syncedToServer", true)
     )
 }
