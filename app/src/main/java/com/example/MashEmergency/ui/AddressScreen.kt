@@ -13,6 +13,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.example.MashEmergency.data.LocationHelper
 import com.example.MashEmergency.data.YandexGeocoderClient
+import com.example.MashEmergency.domain.UserLocation
 import com.example.MashEmergency.ui.PickBuildingDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -56,6 +57,8 @@ fun AddressInputScreen(
     var errorText by remember { mutableStateOf<String?>(null) }
 
     var foundAddress by remember { mutableStateOf<String?>(null) }
+    var foundLat by remember { mutableStateOf<Double?>(null) }
+    var foundLon by remember { mutableStateOf<Double?>(null) }
     var showFoundDialog by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -90,6 +93,8 @@ fun AddressInputScreen(
                 errorText = "Адрес по координатам не найден. Попробуй ещё раз или введи вручную."
             } else {
                 foundAddress = resolved
+                foundLat = lat
+                foundLon = lon
                 showFoundDialog = true
             }
         }
@@ -106,7 +111,14 @@ fun AddressInputScreen(
                 val resolvedAddress = picked.addressText
 
                 scope.launch {
-                    dataStoreHelper.saveAddress(resolvedAddress)
+                    dataStoreHelper.saveUserLocation(
+                        UserLocation(
+                            address = resolvedAddress,
+                            buildingId = resolvedAddress,
+                            lat = picked.lat,
+                            lon = picked.lon
+                        )
+                    )
                     onAddressSaved()
                 }
             }
@@ -208,7 +220,14 @@ fun AddressInputScreen(
                 Button(
                     onClick = {
                         scope.launch {
-                            dataStoreHelper.saveAddress(foundAddress!!)
+                            dataStoreHelper.saveUserLocation(
+                                UserLocation(
+                                    address = foundAddress!!,
+                                    buildingId = foundAddress!!,
+                                    lat = foundLat,
+                                    lon = foundLon
+                                )
+                            )
                             showFoundDialog = false
                             onAddressSaved()
                         }
@@ -267,7 +286,9 @@ fun AddressInputScreen(
                                 if (apartment.isNotBlank()) append(", кв. ${apartment.trim()}")
                             }
 
-                            dataStoreHelper.saveAddress(fullAddress)
+                            dataStoreHelper.saveUserLocation(
+                                UserLocation(address = fullAddress)
+                            )
                             onAddressSaved()
                         }
                     }

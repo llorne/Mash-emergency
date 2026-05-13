@@ -29,6 +29,9 @@ class AlertApiClient(
             .put("lat", alert.lat)
             .put("lon", alert.lon)
             .put("buildingId", alert.buildingId)
+            .put("targetExactBuilding", alert.targetExactBuilding)
+            .put("targetRadiusMeters", alert.targetRadiusMeters)
+            .put("targetAddressDetails", alert.targetAddressDetails?.toJson())
             .put("updatedAtUtc", alert.updatedAtUtc)
 
         val req = Request.Builder()
@@ -143,7 +146,31 @@ private fun JSONObject.toAlertMessage(): AlertMessage {
         lat = if (has("lat") && !isNull("lat")) getDouble("lat") else null,
         lon = if (has("lon") && !isNull("lon")) getDouble("lon") else null,
         buildingId = optString("buildingId", "").ifBlank { null },
+        targetExactBuilding = optBoolean("targetExactBuilding", false),
+        targetRadiusMeters = if (has("targetRadiusMeters") && !isNull("targetRadiusMeters")) {
+            getDouble("targetRadiusMeters")
+        } else {
+            null
+        },
+        targetAddressDetails = optJSONObject("targetAddressDetails")?.toAddressDetails(),
         updatedAtUtc = optLong("updatedAtUtc", timestampUtc)
+    )
+}
+
+private fun AddressDetails.toJson(): JSONObject {
+    return JSONObject()
+        .put("entrance", entrance)
+        .put("floor", floor)
+        .put("apartment", apartment)
+        .put("comment", comment)
+}
+
+private fun JSONObject.toAddressDetails(): AddressDetails {
+    return AddressDetails(
+        entrance = optString("entrance", ""),
+        floor = optString("floor", ""),
+        apartment = optString("apartment", ""),
+        comment = optString("comment", "")
     )
 }
 

@@ -13,5 +13,8 @@ data class AlertMessage(
     val lat: Double? = null,
     val lon: Double? = null,
     val buildingId: String? = null,
+    val targetExactBuilding: Boolean = false,
+    val targetRadiusMeters: Double? = null,
+    val targetAddressDetails: AddressDetails? = null,
     val updatedAtUtc: Long = timestampUtc
 )

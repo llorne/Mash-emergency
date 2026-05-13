@@ -20,6 +20,7 @@ import com.example.MashEmergency.data.AlertApiClient
 import com.example.MashEmergency.data.AlertResponseStore
 import com.example.MashEmergency.data.AlertStore
 import com.example.MashEmergency.domain.AlertMessage
+import com.example.MashEmergency.domain.AlertTargeting
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -164,31 +165,30 @@ class MeshForegroundService : Service() {
                         continue
                     }
 
-                    val address = dataStoreHelper.getAddress.first().trim()
+                    val userLocation = dataStoreHelper.getUserLocation().first()
                     val beforeCount = store.all().size
                     val newAlerts = withContext(Dispatchers.IO) { api.fetchAlerts(lastAfter) }
 
                     if (newAlerts.isNotEmpty()) {
-                        val filtered = if (address.isBlank()) {
-                            newAlerts
-                        } else {
-                            newAlerts.filter { it.address.contains(address, ignoreCase = true) }
+                        newAlerts.forEach { store.upsert(it) }
+                        lastAfter = maxOf(lastAfter, newAlerts.maxOf { it.timestampUtc })
+
+                        val afterCount = store.all().size
+                        if (afterCount > beforeCount) {
+                            engine.onSeedAlertAdded()
                         }
 
-                        if (filtered.isNotEmpty()) {
-                            filtered.forEach { store.upsert(it) }
-                            lastAfter = maxOf(lastAfter, newAlerts.maxOf { it.timestampUtc })
+                        newAlerts.forEach { alert ->
+                            logTargetMatch(alert, userLocation, "HTTP")
+                        }
 
-                            val afterCount = store.all().size
-                            if (afterCount > beforeCount) {
-                                val newest = filtered.maxByOrNull { it.timestampUtc }
-                                if (newest != null) {
-                                    handleIncomingAlert(newest, "HTTP")
-                                    engine.onSeedAlertAdded()
-                                }
-                            }
+                        val newest = newAlerts
+                            .filter { AlertTargeting.matches(it, userLocation) }
+                            .maxByOrNull { it.timestampUtc }
+                        if (newest != null) {
+                            handleIncomingAlert(newest, "HTTP")
                         } else {
-                            lastAfter = maxOf(lastAfter, newAlerts.maxOf { it.timestampUtc })
+                            P2pLog.d("SERVICE", "HTTP alerts stored for relay, none match user location")
                         }
                     }
                 } catch (e: Exception) {
@@ -239,12 +239,42 @@ class MeshForegroundService : Service() {
     }
 
     private fun handleIncomingAlert(alert: AlertMessage, source: String) {
-        latestAlertEvent.tryEmit(alert)
-        latestAlertState.value = alert
-        serviceStatus.value = "Получена тревога ($source): ${alert.messageId.take(8)}"
-        updateNotification("Тревога: ${alert.messageId.take(8)}")
-        startAlarm()
-        P2pLog.d("SERVICE", "handleIncomingAlert source=$source id=${alert.messageId.take(8)}")
+        serviceScope.launch {
+            val userLocation = dataStoreHelper.getUserLocation().first()
+            val match = logTargetMatch(alert, userLocation, source)
+            if (!match.matches) {
+                serviceStatus.value = "Тревога получена для другой зоны: ${alert.messageId.take(8)}"
+                P2pLog.d(
+                    "SERVICE",
+                    "handleIncomingAlert ignored by location source=$source id=${alert.messageId.take(8)}"
+                )
+                return@launch
+            }
+
+            latestAlertEvent.tryEmit(alert)
+            latestAlertState.value = alert
+            serviceStatus.value = "Получена тревога ($source): ${alert.messageId.take(8)}"
+            updateNotification("Тревога: ${alert.messageId.take(8)}")
+            startAlarm()
+            P2pLog.d("SERVICE", "handleIncomingAlert source=$source id=${alert.messageId.take(8)}")
+        }
+    }
+
+    private fun logTargetMatch(
+        alert: AlertMessage,
+        userLocation: com.example.MashEmergency.domain.UserLocation,
+        source: String
+    ): com.example.MashEmergency.domain.TargetMatchResult {
+        val result = AlertTargeting.matchResult(alert, userLocation)
+        P2pLog.d(
+            "TARGET",
+            "source=$source id=${alert.messageId.take(8)} match=${result.matches} reason=${result.reason} " +
+                    "exact=${alert.targetExactBuilding} radius=${alert.targetRadiusMeters} " +
+                    "distance=${result.distanceMeters?.toInt()} allowed=${result.radiusMeters?.toInt()} " +
+                    "alertBuilding=${alert.buildingId?.take(36)} userBuilding=${userLocation.buildingId?.take(36)} " +
+                    "alertLat=${alert.lat} alertLon=${alert.lon} userLat=${userLocation.lat} userLon=${userLocation.lon}"
+        )
+        return result
     }
 
     private fun startAlarm() {

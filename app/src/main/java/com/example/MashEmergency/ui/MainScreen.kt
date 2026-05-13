@@ -49,8 +49,10 @@ import com.example.MashEmergency.p2p.TransferStatus
 import com.example.MashEmergency.ui.AddressDetailsDialog
 import com.example.MashEmergency.ui.AdminAlertTypePanel
 import com.example.MashEmergency.ui.AdminStatsMapDialog
+import com.example.MashEmergency.ui.AdminTargetScopePanel
 import com.example.MashEmergency.ui.PickBuildingDialog
 import com.example.MashEmergency.ui.QuickResponsePanel
+import com.example.MashEmergency.ui.alertTargetScopes
 import com.example.MashEmergency.ui.toAlertTypeLabel
 import com.example.MashEmergency.ui.toResponseLabel
 import kotlinx.coroutines.Dispatchers
@@ -80,6 +82,7 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
     var responseRevision by remember { mutableStateOf(0) }
     var selectedAdminAlertType by remember { mutableStateOf(AlertType.TEST) }
     var customAdminAlertTypeLabel by remember { mutableStateOf("") }
+    var selectedTargetScope by remember { mutableStateOf(alertTargetScopes.first()) }
     var showAdminStatsDialog by remember { mutableStateOf(false) }
     var adminStatsLoading by remember { mutableStateOf(false) }
     var adminStats by remember { mutableStateOf<List<AdminAlertStats>>(emptyList()) }
@@ -218,6 +221,8 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                     lat = picked.lat,
                     lon = picked.lon,
                     buildingId = picked.addressText,
+                    targetExactBuilding = selectedTargetScope.exactBuilding,
+                    targetRadiusMeters = selectedTargetScope.radiusMeters,
                     updatedAtUtc = System.currentTimeMillis()
                 )
 
@@ -358,6 +363,11 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                 customTypeLabel = customAdminAlertTypeLabel,
                 onSelectedTypeChange = { selectedAdminAlertType = it },
                 onCustomTypeLabelChange = { customAdminAlertTypeLabel = it }
+            )
+
+            AdminTargetScopePanel(
+                selected = selectedTargetScope,
+                onSelectedChange = { selectedTargetScope = it }
             )
 
             OutlinedButton(

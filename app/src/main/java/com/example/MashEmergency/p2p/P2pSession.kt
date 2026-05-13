@@ -106,6 +106,9 @@ class P2pSession(
                 .put("lat", a.lat)
                 .put("lon", a.lon)
                 .put("buildingId", a.buildingId)
+                .put("targetExactBuilding", a.targetExactBuilding)
+                .put("targetRadiusMeters", a.targetRadiusMeters)
+                .put("targetAddressDetails", a.targetAddressDetails?.toJson())
                 .put("updatedAtUtc", a.updatedAtUtc)
 
             if (ENABLE_PACKET_LOGS) Log.d("P2P_JSON", json.toString(2))
@@ -163,6 +166,13 @@ class P2pSession(
                 lat = if (o.has("lat") && !o.isNull("lat")) o.getDouble("lat") else null,
                 lon = if (o.has("lon") && !o.isNull("lon")) o.getDouble("lon") else null,
                 buildingId = o.optString("buildingId", "").ifBlank { null },
+                targetExactBuilding = o.optBoolean("targetExactBuilding", false),
+                targetRadiusMeters = if (o.has("targetRadiusMeters") && !o.isNull("targetRadiusMeters")) {
+                    o.getDouble("targetRadiusMeters")
+                } else {
+                    null
+                },
+                targetAddressDetails = o.optJSONObject("targetAddressDetails")?.toAddressDetails(),
                 updatedAtUtc = o.optLong("updatedAtUtc", timestampUtc)
             )
         }
@@ -194,4 +204,19 @@ class P2pSession(
                 syncedToServer = o.optBoolean("syncedToServer", false)
             )
         }
+
+    private fun AddressDetails.toJson(): JSONObject =
+        JSONObject()
+            .put("entrance", entrance)
+            .put("floor", floor)
+            .put("apartment", apartment)
+            .put("comment", comment)
+
+    private fun JSONObject.toAddressDetails(): AddressDetails =
+        AddressDetails(
+            entrance = optString("entrance", ""),
+            floor = optString("floor", ""),
+            apartment = optString("apartment", ""),
+            comment = optString("comment", "")
+        )
 }
