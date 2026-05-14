@@ -161,6 +161,14 @@ class MeshForegroundService : Service() {
                 }
             }
 
+            ACTION_LOCAL_RESPONSE_ADDED -> {
+                val responseId = intent?.getStringExtra(EXTRA_RESPONSE_ID).orEmpty()
+                P2pLog.d("SERVICE", "onStartCommand ACTION_LOCAL_RESPONSE_ADDED id=$responseId")
+                if (::engine.isInitialized && responseId.isNotBlank()) {
+                    engine.onLocalResponseAdded(responseId)
+                }
+            }
+
             ACTION_START, null -> {
                 P2pLog.d("SERVICE", "onStartCommand ACTION_START")
             }
@@ -393,7 +401,9 @@ class MeshForegroundService : Service() {
         const val ACTION_MANUAL_CREATE_GROUP = "com.example.MashEmergency.action.MANUAL_CREATE_GROUP"
         const val ACTION_MANUAL_RELAY_GROUP = "com.example.MashEmergency.action.MANUAL_RELAY_GROUP"
         const val ACTION_MANUAL_DISCONNECT = "com.example.MashEmergency.action.MANUAL_DISCONNECT"
+        const val ACTION_LOCAL_RESPONSE_ADDED = "com.example.MashEmergency.action.LOCAL_RESPONSE_ADDED"
         const val EXTRA_PEER_ADDRESS = "peerAddress"
+        const val EXTRA_RESPONSE_ID = "responseId"
 
         val latestAlertEvent = MutableSharedFlow<AlertMessage>(extraBufferCapacity = 1)
         val latestAlertState = MutableStateFlow<AlertMessage?>(null)
@@ -449,6 +459,14 @@ class MeshForegroundService : Service() {
 
         fun disconnectPeer(context: Context) {
             sendAction(context, ACTION_MANUAL_DISCONNECT)
+        }
+
+        fun notifyLocalResponseAdded(context: Context, responseId: String) {
+            val intent = Intent(context, MeshForegroundService::class.java).apply {
+                action = ACTION_LOCAL_RESPONSE_ADDED
+                putExtra(EXTRA_RESPONSE_ID, responseId)
+            }
+            startServiceCompat(context, intent)
         }
 
         private fun sendAction(context: Context, actionName: String) {

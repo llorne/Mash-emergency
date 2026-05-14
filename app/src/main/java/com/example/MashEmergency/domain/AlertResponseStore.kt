@@ -53,10 +53,22 @@ class AlertResponseStore(
         }
 
         if (response.updatedAtUtc >= existing.updatedAtUtc) {
-            items[response.responseId] = response
+            val merged = response.copy(
+                syncedToServer = existing.syncedToServer || response.syncedToServer
+            )
+
+            if (merged == existing) {
+                P2pLog.d(
+                    "RESP_STORE",
+                    "upsert skipped same id=${response.responseId.take(8)}"
+                )
+                return
+            }
+
+            items[response.responseId] = merged
             P2pLog.d(
                 "RESP_STORE",
-                "upsert existed=true updated id=${response.responseId.take(8)} alert=${response.alertId.take(8)} type=${response.responseType}"
+                "upsert existed=true updated id=${merged.responseId.take(8)} alert=${merged.alertId.take(8)} type=${merged.responseType}"
             )
             saveToDisk()
         } else {

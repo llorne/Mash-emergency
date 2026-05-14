@@ -317,6 +317,7 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                         val existing = responseStore.getById(response.responseId)
 
                         responseStore.upsert(response)
+                        MeshForegroundService.notifyLocalResponseAdded(context, response.responseId)
                         P2pLog.d(
                             "UI_RESPONSE",
                             "saved id=${response.responseId.take(8)} alert=${response.alertId.take(8)} type=${response.responseType} existed=${existing != null} message=${response.message.take(40)}"
@@ -475,7 +476,7 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                 Text("Connected: ${meshUiState.connected}")
                 Text("Connecting: ${meshUiState.connecting}")
                 Text("GO: ${meshUiState.isGroupOwner}")
-                Text("Automatic mode: discovery and sync enabled")
+                Text("Old automatic mesh: discover, connect, sync, disconnect")
 
                 OutlinedButton(
                     onClick = { MeshForegroundService.discoverPeers(context) },
@@ -483,22 +484,6 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                     enabled = !meshUiState.connected && !meshUiState.connecting
                 ) {
                     Text("Поиск устройств")
-                }
-
-                OutlinedButton(
-                    onClick = { MeshForegroundService.createGroup(context) },
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = !meshUiState.connected && !meshUiState.connecting
-                ) {
-                    Text("Создать группу")
-                }
-
-                OutlinedButton(
-                    onClick = { MeshForegroundService.relayGroup(context) },
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = !meshUiState.connecting
-                ) {
-                    Text("Раздать дальше")
                 }
 
                 OutlinedButton(

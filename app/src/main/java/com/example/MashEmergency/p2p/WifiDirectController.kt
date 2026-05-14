@@ -373,7 +373,7 @@ class WiFiDirectController(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    fun connect(deviceAddress: String, groupOwnerIntent: Int = 7) {
+    fun connect(deviceAddress: String, groupOwnerIntent: Int? = null) {
         lastFailureReason = null
         val current = _state.value
 
@@ -403,16 +403,15 @@ class WiFiDirectController(private val context: Context) {
         connectRequestedAtMs = System.currentTimeMillis()
         keepLastPeersUntilMs = connectRequestedAtMs + peerListGraceMs
 
+        val requestedGoIntent = groupOwnerIntent?.coerceIn(0, 15)
         val config = WifiP2pConfig().apply {
             this.deviceAddress = peer.address
             wps.setup = WpsInfo.PBC
-            this.groupOwnerIntent = groupOwnerIntent.coerceIn(0, 15)
+            requestedGoIntent?.let { this.groupOwnerIntent = it }
         }
 
-        P2pLog.d(
-            "WFD",
-            "connect requested -> ${peer.name} (${peer.address}), goIntent=${config.groupOwnerIntent}"
-        )
+        val intentText = requestedGoIntent?.let { ", goIntent=$it" }.orEmpty()
+        P2pLog.d("WFD", "connect requested -> ${peer.name} (${peer.address})$intentText")
 
         _state.value = current.copy(
             connecting = true,

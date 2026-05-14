@@ -6,7 +6,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.net.InetAddress
-import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
@@ -20,9 +19,8 @@ object WiFiDirectTcpBridge {
         acceptIdleTimeoutMs: Int = 3_000
     ): Int = withContext(Dispatchers.IO) {
         coroutineScope {
-            ServerSocket().use { ss ->
+            ServerSocket(PORT).use { ss ->
                 ss.reuseAddress = true
-                ss.bind(InetSocketAddress(PORT))
                 ss.soTimeout = acceptIdleTimeoutMs
 
                 val startedAt = System.currentTimeMillis()
@@ -81,18 +79,14 @@ object WiFiDirectTcpBridge {
         var lastError: Exception? = null
         var socket: Socket? = null
 
-        for (attempt in 1..6) {
+        for (attempt in 1..4) {
             try {
                 P2pLog.d(
                     "SYNC",
                     "CLIENT tcp connect attempt=$attempt host=${goAddress.hostAddress}:$PORT"
                 )
 
-                val s = Socket()
-                s.soTimeout = 5_000
-                s.connect(InetSocketAddress(goAddress.hostAddress, PORT), 2_000)
-
-                socket = s
+                socket = Socket(goAddress, PORT)
                 break
             } catch (e: Exception) {
                 lastError = e
@@ -100,13 +94,15 @@ object WiFiDirectTcpBridge {
                     "SYNC",
                     "CLIENT tcp connect failed attempt=$attempt: ${e.javaClass.simpleName}: ${e.message}"
                 )
-                delay(700)
+                delay(500)
             }
         }
 
         val s = socket ?: throw (lastError ?: IllegalStateException("TCP connect failed"))
 
         s.use {
+            it.soTimeout = 5_000
+
             val reader = it.getInputStream().bufferedReader()
             val writer = it.getOutputStream().bufferedWriter()
 
