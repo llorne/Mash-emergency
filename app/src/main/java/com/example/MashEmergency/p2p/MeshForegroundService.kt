@@ -117,6 +117,50 @@ class MeshForegroundService : Service() {
                 serviceStatus.value = "Тревога подтверждена"
             }
 
+            ACTION_MANUAL_DISCOVER -> {
+                P2pLog.d("SERVICE", "onStartCommand ACTION_MANUAL_DISCOVER")
+                if (::engine.isInitialized) {
+                    engine.manualDiscover()
+                } else {
+                    serviceStatus.value = "P2P engine is not ready yet"
+                }
+            }
+
+            ACTION_MANUAL_CONNECT -> {
+                val peerAddress = intent?.getStringExtra(EXTRA_PEER_ADDRESS).orEmpty()
+                P2pLog.d("SERVICE", "onStartCommand ACTION_MANUAL_CONNECT peer=$peerAddress")
+                if (::engine.isInitialized && peerAddress.isNotBlank()) {
+                    engine.manualConnect(peerAddress)
+                } else {
+                    serviceStatus.value = "P2P peer is not ready"
+                }
+            }
+
+            ACTION_MANUAL_CREATE_GROUP -> {
+                P2pLog.d("SERVICE", "onStartCommand ACTION_MANUAL_CREATE_GROUP")
+                if (::engine.isInitialized) {
+                    engine.manualCreateGroup()
+                } else {
+                    serviceStatus.value = "P2P engine is not ready yet"
+                }
+            }
+
+            ACTION_MANUAL_RELAY_GROUP -> {
+                P2pLog.d("SERVICE", "onStartCommand ACTION_MANUAL_RELAY_GROUP")
+                if (::engine.isInitialized) {
+                    engine.manualRelayGroup()
+                } else {
+                    serviceStatus.value = "P2P engine is not ready yet"
+                }
+            }
+
+            ACTION_MANUAL_DISCONNECT -> {
+                P2pLog.d("SERVICE", "onStartCommand ACTION_MANUAL_DISCONNECT")
+                if (::engine.isInitialized) {
+                    engine.manualDisconnect()
+                }
+            }
+
             ACTION_START, null -> {
                 P2pLog.d("SERVICE", "onStartCommand ACTION_START")
             }
@@ -166,16 +210,16 @@ class MeshForegroundService : Service() {
                     }
 
                     val userLocation = dataStoreHelper.getUserLocation().first()
-                    val beforeCount = store.all().size
+                    val beforeIds = store.getKnownIds().toSet()
                     val newAlerts = withContext(Dispatchers.IO) { api.fetchAlerts(lastAfter) }
 
                     if (newAlerts.isNotEmpty()) {
                         newAlerts.forEach { store.upsert(it) }
                         lastAfter = maxOf(lastAfter, newAlerts.maxOf { it.timestampUtc })
 
-                        val afterCount = store.all().size
-                        if (afterCount > beforeCount) {
-                            engine.onSeedAlertAdded()
+                        val newlyStoredAlerts = newAlerts.filter { it.messageId !in beforeIds }
+                        if (newlyStoredAlerts.isNotEmpty()) {
+                            engine.onSeedAlertsAdded(newlyStoredAlerts)
                         }
 
                         newAlerts.forEach { alert ->
@@ -344,6 +388,12 @@ class MeshForegroundService : Service() {
         const val ACTION_START = "com.example.MashEmergency.action.START_MESH"
         const val ACTION_STOP = "com.example.MashEmergency.action.STOP_MESH"
         const val ACTION_STOP_ALARM = "com.example.MashEmergency.action.STOP_ALARM"
+        const val ACTION_MANUAL_DISCOVER = "com.example.MashEmergency.action.MANUAL_DISCOVER"
+        const val ACTION_MANUAL_CONNECT = "com.example.MashEmergency.action.MANUAL_CONNECT"
+        const val ACTION_MANUAL_CREATE_GROUP = "com.example.MashEmergency.action.MANUAL_CREATE_GROUP"
+        const val ACTION_MANUAL_RELAY_GROUP = "com.example.MashEmergency.action.MANUAL_RELAY_GROUP"
+        const val ACTION_MANUAL_DISCONNECT = "com.example.MashEmergency.action.MANUAL_DISCONNECT"
+        const val EXTRA_PEER_ADDRESS = "peerAddress"
 
         val latestAlertEvent = MutableSharedFlow<AlertMessage>(extraBufferCapacity = 1)
         val latestAlertState = MutableStateFlow<AlertMessage?>(null)
@@ -375,6 +425,45 @@ class MeshForegroundService : Service() {
                 action = ACTION_STOP_ALARM
             }
             context.startService(intent)
+        }
+
+        fun discoverPeers(context: Context) {
+            sendAction(context, ACTION_MANUAL_DISCOVER)
+        }
+
+        fun connectPeer(context: Context, peerAddress: String) {
+            val intent = Intent(context, MeshForegroundService::class.java).apply {
+                action = ACTION_MANUAL_CONNECT
+                putExtra(EXTRA_PEER_ADDRESS, peerAddress)
+            }
+            startServiceCompat(context, intent)
+        }
+
+        fun createGroup(context: Context) {
+            sendAction(context, ACTION_MANUAL_CREATE_GROUP)
+        }
+
+        fun relayGroup(context: Context) {
+            sendAction(context, ACTION_MANUAL_RELAY_GROUP)
+        }
+
+        fun disconnectPeer(context: Context) {
+            sendAction(context, ACTION_MANUAL_DISCONNECT)
+        }
+
+        private fun sendAction(context: Context, actionName: String) {
+            val intent = Intent(context, MeshForegroundService::class.java).apply {
+                action = actionName
+            }
+            startServiceCompat(context, intent)
+        }
+
+        private fun startServiceCompat(context: Context, intent: Intent) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
         }
     }
 }

@@ -30,6 +30,7 @@ class P2pEngine(
     private var clientSyncJob: Job? = null
 
     private var running = false
+    private val automaticWifiDirectEnabled = true
 
     // relay-state
     private var hasPendingRelay = false
@@ -44,8 +45,11 @@ class P2pEngine(
     private var lastSyncAt = 0L
     private var lastBusyUntil = 0L
     private var lastDisconnectAt = 0L
+    private var lastPassiveConnectAt = 0L
     private var connectedSinceAt = 0L
     private var disconnectHoldUntil = 0L
+    private var manualGroupHoldUntil = 0L
+    private var connectionEpoch = 0L
 
     // targeting
     private var nextPeerIndex = 0
@@ -57,16 +61,17 @@ class P2pEngine(
 
     // intervals
     private val passiveDiscoverIntervalMs = 15_000L
+    private val passiveConnectIntervalMs = 20_000L
     private val activeDiscoverIntervalMs = 4_000L
-    private val activeConnectCooldownMs = 8_000L
+    private val activeConnectCooldownMs = 6_000L
     private val syncCooldownMs = 5_000L
     private val connectTimeoutMs = 12_000L
 
     private val peerSuccessCooldownMs = 45_000L
     private val peerFailCooldownMs = 8_000L
 
-    private val busyBackoffBaseMs = 10_000L
-    private val busyBackoffJitterMs = 6_000L
+    private val busyBackoffBaseMs = 6_000L
+    private val busyBackoffJitterMs = 4_000L
 
     private val fastDisconnectAfterReceiveMs = 1_000L
     private val normalPostSyncHoldMs = 8_000L
@@ -74,17 +79,24 @@ class P2pEngine(
 
     private val burstDurationMs = 180_000L
     private val postSyncFanoutMs = 180_000L
+    private val activeGroupHoldMs = 45_000L
 
     // recovery
     private val clientPreTcpDelayMs = 1_200L
     private val connectedWatchdogMs = 30_000L
 
+    private fun bumpConnectionEpoch(reason: String): Long {
+        connectionEpoch += 1L
+        P2pLog.d("ENGINE", "connectionEpoch=$connectionEpoch reason=$reason")
+        return connectionEpoch
+    }
+
     fun start() {
         if (running) return
         running = true
 
-        P2pLog.d("ENGINE", "start()")
-        onStatusChanged("P2P engine started")
+        P2pLog.d("ENGINE", "start() automatic mode: auto discover/connect enabled")
+        onStatusChanged("P2P automatic mode: discovering and syncing")
 
         loopJob = scope.launch {
             runCatching { controller.discover() }
@@ -99,6 +111,104 @@ class P2pEngine(
                 }
                 delay(1500)
             }
+        }
+    }
+
+    fun manualDiscover() {
+        scope.launch {
+            lastDiscoverAt = System.currentTimeMillis()
+            lastBusyUntil = 0L
+            P2pLog.d("ENGINE", "manual discover()")
+            onStatusChanged("Wi-Fi Direct: manual search")
+
+            runCatching { controller.discover() }
+                .onFailure {
+                    P2pLog.e("ENGINE", "manual discover failed", it)
+                    onStatusChanged("Wi-Fi Direct manual search error: ${it.message}")
+                }
+        }
+    }
+
+    fun manualConnect(peerAddress: String) {
+        scope.launch {
+            val state = controller.state.value
+            val peer = state.peers.firstOrNull { it.address == peerAddress }
+            if (peer == null) {
+                P2pLog.d("ENGINE", "manual connect skipped: peer not found for $peerAddress")
+                onStatusChanged("Wi-Fi Direct: peer not found")
+                return@launch
+            }
+
+            recentPeerFailUntil.remove(peer.address)
+            lastBusyUntil = 0L
+            lastConnectAt = 0L
+            lastDisconnectAt = 0L
+            P2pLog.d("ENGINE", "manual connect requested -> ${peer.name} ${peer.address}")
+            connectToPeer(peer, System.currentTimeMillis(), "manual connect")
+        }
+    }
+
+    fun manualDisconnect() {
+        scope.launch {
+            P2pLog.d("ENGINE", "manual disconnect()")
+            currentTargetPeerAddress = null
+            connectedSinceAt = 0L
+            disconnectHoldUntil = 0L
+            manualGroupHoldUntil = 0L
+            lastBusyUntil = 0L
+            bumpConnectionEpoch("manual-disconnect")
+            runCatching { controller.disconnect() }
+                .onFailure { P2pLog.e("ENGINE", "manual disconnect failed", it) }
+        }
+    }
+
+    fun manualCreateGroup() {
+        scope.launch {
+            lastBusyUntil = 0L
+            lastConnectAt = 0L
+            lastDisconnectAt = 0L
+            bumpConnectionEpoch("manual-create-group")
+            manualGroupHoldUntil = System.currentTimeMillis() + 120_000L
+            P2pLog.d("ENGINE", "manual createGroup() holdUntil=$manualGroupHoldUntil")
+            onStatusChanged("Wi-Fi Direct: create group")
+
+            runCatching { controller.createGroup() }
+                .onFailure {
+                    P2pLog.e("ENGINE", "manual createGroup failed", it)
+                    onStatusChanged("Wi-Fi Direct create group error: ${it.message}")
+                }
+        }
+    }
+
+    fun manualRelayGroup() {
+        scope.launch {
+            P2pLog.d("ENGINE", "manual relay group: disconnect then createGroup()")
+            onStatusChanged("Wi-Fi Direct: preparing relay group")
+
+            currentTargetPeerAddress = null
+            connectedSinceAt = 0L
+            disconnectHoldUntil = 0L
+            manualGroupHoldUntil = 0L
+            lastBusyUntil = 0L
+            lastConnectAt = 0L
+            lastDisconnectAt = 0L
+            bumpConnectionEpoch("manual-relay-disconnect")
+
+            runCatching { controller.disconnect() }
+                .onFailure { P2pLog.e("ENGINE", "manual relay disconnect failed", it) }
+
+            delay(1_800L)
+
+            bumpConnectionEpoch("manual-relay-create-group")
+            manualGroupHoldUntil = System.currentTimeMillis() + 120_000L
+            P2pLog.d("ENGINE", "manual relay createGroup() holdUntil=$manualGroupHoldUntil")
+            onStatusChanged("Wi-Fi Direct: relay group")
+
+            runCatching { controller.createGroup() }
+                .onFailure {
+                    P2pLog.e("ENGINE", "manual relay createGroup failed", it)
+                    onStatusChanged("Wi-Fi Direct relay group error: ${it.message}")
+                }
         }
     }
 
@@ -117,6 +227,11 @@ class P2pEngine(
     fun onSeedAlertAdded() {
         val newest = store.all().firstOrNull() ?: return
         markRelayNeeded(newest, "onSeedAlertAdded")
+    }
+
+    fun onSeedAlertsAdded(alerts: List<AlertMessage>) {
+        val newestAdded = alerts.maxByOrNull { it.timestampUtc } ?: return
+        markRelayNeeded(newestAdded, "onSeedAlertsAdded")
     }
 
     fun markExistingAlertsAsSeen() {
@@ -146,8 +261,11 @@ class P2pEngine(
         if (state.connected) {
             if (connectedSinceAt == 0L) {
                 connectedSinceAt = now
+                bumpConnectionEpoch("connected")
                 P2pLog.d("ENGINE", "connectedSinceAt initialized=$connectedSinceAt")
-            } else if (now - connectedSinceAt > connectedWatchdogMs &&
+            } else if (
+                !(state.isGroupOwner && now < manualGroupHoldUntil) &&
+                now - connectedSinceAt > connectedWatchdogMs &&
                 goServerJob?.isActive != true &&
                 clientSyncJob?.isActive != true
             ) {
@@ -178,13 +296,20 @@ class P2pEngine(
             return
         }
 
-        if (controller.consumeBusyFailure()) {
-            setBusyBackoff(now, "consumeBusyFailure")
+        controller.consumeConnectionFailureReason()?.let { reason ->
+            currentTargetPeerAddress?.let { markPeerFail(it) }
+            currentTargetPeerAddress = null
+            setBusyBackoff(now, "connectFailure=$reason")
+            recoverFromBrokenSession("connect-failure-$reason")
             return
         }
 
         if (state.connecting) {
             P2pLog.d("ENGINE", "tick: waiting for connect to finish")
+            return
+        }
+
+        if (!automaticWifiDirectEnabled) {
             return
         }
 
@@ -194,9 +319,30 @@ class P2pEngine(
                 P2pLog.d("ENGINE", "passive auto-discover()")
                 runCatching { controller.discover() }
                     .onFailure { P2pLog.e("ENGINE", "passive discover failed", it) }
-            } else {
-                P2pLog.d("ENGINE", "passive mode: waiting next discover window")
             }
+
+            if (state.peers.isNotEmpty() &&
+                now - lastPassiveConnectAt >= passiveConnectIntervalMs &&
+                now - lastConnectAt >= activeConnectCooldownMs &&
+                now - lastDisconnectAt >= disconnectCooldownMs
+            ) {
+                val peer = chooseNextPeer(state) ?: run {
+                    P2pLog.d("ENGINE", "passive pull: no peer selected")
+                    return
+                }
+                lastPassiveConnectAt = now
+                connectToPeer(peer, now, "passive pull")
+                return
+            }
+
+            P2pLog.d("ENGINE", "passive mode: advertising only, waiting for active peer")
+            return
+        }
+
+        if (now - lastConnectAt >= activeConnectCooldownMs &&
+            now - lastDisconnectAt >= disconnectCooldownMs
+        ) {
+            createRelayGroup(now, if (hasPendingRelay) "active relay" else "response relay")
             return
         }
 
@@ -230,15 +376,42 @@ class P2pEngine(
             return
         }
 
+        connectToPeer(peer, now, "active sync")
+    }
+
+    private fun createRelayGroup(now: Long, reason: String) {
+        currentTargetPeerAddress = null
+        lastConnectAt = now
+        manualGroupHoldUntil = now + activeGroupHoldMs
+        bumpConnectionEpoch("auto-create-group-$reason")
+
+        P2pLog.d("ENGINE", "createGroup() reason=$reason holdUntil=$manualGroupHoldUntil")
+        onStatusChanged("Wi-Fi Direct: relay group")
+
+        runCatching { controller.createGroup() }
+            .onFailure {
+                P2pLog.e("ENGINE", "createGroup failed", it)
+                onStatusChanged("Wi-Fi Direct create group error: ${it.message}")
+            }
+    }
+
+    private fun connectToPeer(peer: PeerUi, now: Long, reason: String) {
         currentTargetPeerAddress = peer.address
         lastConnectAt = now
+        val groupOwnerIntent = when {
+            reason == "manual connect" -> 0
+            reason == "passive pull" -> 0
+            responseStore.unsynced().isNotEmpty() -> 0
+            else -> 7
+        }
 
-        P2pLog.d("ENGINE", "connect() -> peer=${peer.name} ${peer.address}")
+        P2pLog.d("ENGINE", "connect() reason=$reason goIntent=$groupOwnerIntent -> peer=${peer.name} ${peer.address}")
         onStatusChanged("Wi-Fi Direct: подключаюсь к ${peer.name}")
 
-        runCatching { controller.connect(peer.address) }
+        runCatching { controller.connect(peer.address, groupOwnerIntent) }
             .onFailure {
                 markPeerFail(peer.address)
+                currentTargetPeerAddress = null
                 P2pLog.e("ENGINE", "connect failed", it)
                 onStatusChanged("Wi-Fi Direct connect error: ${it.message}")
             }
@@ -258,12 +431,14 @@ class P2pEngine(
             !successBlocked && !failBlocked
         }
 
-        val pool = if (preferred.isNotEmpty()) preferred else sorted
+        val pool = preferred
 
         P2pLog.d(
             "ENGINE",
             "chooseNextPeer preferred=${preferred.size}/${sorted.size} pool=${pool.joinToString { it.name }}"
         )
+
+        if (pool.isEmpty()) return null
 
         currentTargetPeerAddress?.let { currentTarget ->
             val same = pool.firstOrNull { it.address == currentTarget }
@@ -302,7 +477,7 @@ class P2pEngine(
         lastSyncAt = now
 
         goServerJob = scope.launch(Dispatchers.IO) {
-            val beforeNewestId = store.all().firstOrNull()?.messageId
+            val beforeIds = store.getKnownIds().toSet()
             val beforeCount = store.all().size
             val startedAt = System.currentTimeMillis()
 
@@ -318,35 +493,54 @@ class P2pEngine(
                     store = store,
                     responseStore = responseStore
                 )
-                WiFiDirectTcpBridge.syncAsGo(session)
+                val completedClients = WiFiDirectTcpBridge.syncAsGo(session)
 
                 val syncDuration = System.currentTimeMillis() - startedAt
                 val afterCount = store.all().size
-                val newest = store.all().firstOrNull()
+                val newlyReceivedAlerts = store.all().filter { it.messageId !in beforeIds }
+                val newestReceived = newlyReceivedAlerts.maxByOrNull { it.timestampUtc }
                 val peerName = state.connectedPeerName ?: "Unknown peer"
                 val peerAddress = resolveConnectedPeerAddress(state)
 
+                if (completedClients == 0) {
+                    P2pLog.d(
+                        "SYNC",
+                        "GO sync no TCP clients, peer=$peerName, duration=$syncDuration"
+                    )
+                    if (System.currentTimeMillis() < manualGroupHoldUntil) {
+                        onStatusChanged("Wi-Fi Direct: GO waiting for client")
+                        return@launch
+                    }
+                    markPeerFail(peerAddress)
+                    onStatusChanged("Wi-Fi Direct: GO sync without TCP client")
+                    scheduleDisconnectAfterHold(
+                        reason = "GO sync no TCP client",
+                        holdMs = fastDisconnectAfterReceiveMs
+                    )
+                    return@launch
+                }
+
                 P2pLog.d(
                     "SYNC",
-                    "GO sync end, peer=$peerName, alertsAfter=$afterCount, duration=$syncDuration"
+                    "GO sync end, peer=$peerName, completed=$completedClients, alertsAfter=$afterCount, duration=$syncDuration"
                 )
 
                 var receivedNewAlert = false
 
-                if (afterCount > beforeCount && newest != null && newest.messageId != beforeNewestId) {
+                if (newestReceived != null) {
                     receivedNewAlert = true
-                    markRelayNeeded(newest, "GO sync received")
-                    notifyNewAlert(newest)
+                    markRelayNeeded(newestReceived, "GO sync received")
+                    notifyNewAlert(newestReceived)
 
                     onTransferStatus(
                         TransferStatus(
                             direction = "RECEIVED",
                             peerName = peerName,
-                            alertIdShort = newest.messageId.take(8),
-                            originalSenderId = newest.senderDeviceId,
-                            endToEndDelayMs = System.currentTimeMillis() - newest.timestampUtc,
+                            alertIdShort = newestReceived.messageId.take(8),
+                            originalSenderId = newestReceived.senderDeviceId,
+                            endToEndDelayMs = System.currentTimeMillis() - newestReceived.timestampUtc,
                             syncDurationMs = syncDuration,
-                            transferredCount = afterCount - beforeCount
+                            transferredCount = newlyReceivedAlerts.size
                         )
                     )
 
@@ -380,7 +574,7 @@ class P2pEngine(
         lastSyncAt = now
 
         clientSyncJob = scope.launch(Dispatchers.IO) {
-            val beforeNewestId = store.all().firstOrNull()?.messageId
+            val beforeIds = store.getKnownIds().toSet()
             val beforeCount = store.all().size
             val startedAt = System.currentTimeMillis()
 
@@ -401,6 +595,8 @@ class P2pEngine(
 
                 if (!controller.state.value.connected) {
                     P2pLog.d("SYNC", "CLIENT sync aborted: connection dropped before TCP start")
+                    markPeerFail(resolveConnectedPeerAddress(state))
+                    recoverFromBrokenSession("client-connection-dropped-before-tcp")
                     return@launch
                 }
 
@@ -408,7 +604,8 @@ class P2pEngine(
 
                 val syncDuration = System.currentTimeMillis() - startedAt
                 val afterCount = store.all().size
-                val newest = store.all().firstOrNull()
+                val newlyReceivedAlerts = store.all().filter { it.messageId !in beforeIds }
+                val newestReceived = newlyReceivedAlerts.maxByOrNull { it.timestampUtc }
                 val peerName = state.connectedPeerName ?: "Unknown peer"
                 val peerAddress = resolveConnectedPeerAddress(state)
 
@@ -419,20 +616,20 @@ class P2pEngine(
 
                 var receivedNewAlert = false
 
-                if (afterCount > beforeCount && newest != null && newest.messageId != beforeNewestId) {
+                if (newestReceived != null) {
                     receivedNewAlert = true
-                    markRelayNeeded(newest, "CLIENT sync received")
-                    notifyNewAlert(newest)
+                    markRelayNeeded(newestReceived, "CLIENT sync received")
+                    notifyNewAlert(newestReceived)
 
                     onTransferStatus(
                         TransferStatus(
                             direction = "RECEIVED",
                             peerName = peerName,
-                            alertIdShort = newest.messageId.take(8),
-                            originalSenderId = newest.senderDeviceId,
-                            endToEndDelayMs = System.currentTimeMillis() - newest.timestampUtc,
+                            alertIdShort = newestReceived.messageId.take(8),
+                            originalSenderId = newestReceived.senderDeviceId,
+                            endToEndDelayMs = System.currentTimeMillis() - newestReceived.timestampUtc,
                             syncDurationMs = syncDuration,
-                            transferredCount = afterCount - beforeCount
+                            transferredCount = newlyReceivedAlerts.size
                         )
                     )
 
@@ -458,10 +655,19 @@ class P2pEngine(
     }
 
     private fun scheduleDisconnectAfterHold(reason: String, holdMs: Long) {
+        val scheduledEpoch = connectionEpoch
         scope.launch {
             P2pLog.d("ENGINE", "holding connection before disconnect, reason=$reason, holdMs=$holdMs")
             disconnectHoldUntil = System.currentTimeMillis() + holdMs
             delay(holdMs)
+
+            if (scheduledEpoch != connectionEpoch) {
+                P2pLog.d(
+                    "ENGINE",
+                    "disconnectAfterHold skipped stale reason=$reason scheduledEpoch=$scheduledEpoch currentEpoch=$connectionEpoch"
+                )
+                return@launch
+            }
 
             val state = controller.state.value
             if (!state.connected) return@launch
@@ -471,6 +677,7 @@ class P2pEngine(
             currentTargetPeerAddress = null
             connectedSinceAt = 0L
             disconnectHoldUntil = 0L
+            bumpConnectionEpoch("disconnect-after-hold")
 
             P2pLog.d("ENGINE", "disconnectAfterHold() reason=$reason")
 
@@ -509,8 +716,9 @@ class P2pEngine(
             connectedSinceAt = 0L
             disconnectHoldUntil = 0L
             lastDisconnectAt = System.currentTimeMillis()
+            bumpConnectionEpoch("recovery-$reason")
 
-            runCatching { controller.resetStuckConnectionAttempt() }
+            runCatching { controller.resetStuckConnectionAttempt(removeGroup = automaticWifiDirectEnabled) }
                 .onFailure { P2pLog.e("ENGINE", "resetStuckConnectionAttempt failed during recovery", it) }
 
             onStatusChanged("Wi-Fi Direct recovery: $reason")

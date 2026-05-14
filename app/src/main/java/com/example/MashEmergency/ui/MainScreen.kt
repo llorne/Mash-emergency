@@ -475,6 +475,39 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                 Text("Connected: ${meshUiState.connected}")
                 Text("Connecting: ${meshUiState.connecting}")
                 Text("GO: ${meshUiState.isGroupOwner}")
+                Text("Automatic mode: discovery and sync enabled")
+
+                OutlinedButton(
+                    onClick = { MeshForegroundService.discoverPeers(context) },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !meshUiState.connected && !meshUiState.connecting
+                ) {
+                    Text("Поиск устройств")
+                }
+
+                OutlinedButton(
+                    onClick = { MeshForegroundService.createGroup(context) },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !meshUiState.connected && !meshUiState.connecting
+                ) {
+                    Text("Создать группу")
+                }
+
+                OutlinedButton(
+                    onClick = { MeshForegroundService.relayGroup(context) },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !meshUiState.connecting
+                ) {
+                    Text("Раздать дальше")
+                }
+
+                OutlinedButton(
+                    onClick = { MeshForegroundService.disconnectPeer(context) },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = true
+                ) {
+                    Text("Сбросить Wi-Fi Direct")
+                }
                 Text("GO IP: ${meshUiState.groupOwnerAddress?.hostAddress ?: "—"}")
                 Text("Peer: ${meshUiState.connectedPeerName ?: "—"}")
 
@@ -485,6 +518,13 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                     Text("— устройств не видно —")
                 } else {
                     meshUiState.peers.forEach { peer: PeerUi ->
+                        Button(
+                            onClick = { MeshForegroundService.connectPeer(context, peer.address) },
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !meshUiState.connected && !meshUiState.connecting
+                        ) {
+                            Text("Подключиться к ${peer.name}")
+                        }
                         Text("• ${peer.name} (${peer.address})")
                     }
                 }

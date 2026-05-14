@@ -16,12 +16,13 @@ object WiFiDirectTcpBridge {
 
     suspend fun syncAsGo(
         serverSession: P2pSession,
-        serverAcceptWindowMs: Long = 12_000L,
-        acceptIdleTimeoutMs: Int = 6_000
-    ) = withContext(Dispatchers.IO) {
+        serverAcceptWindowMs: Long = 15_000L,
+        acceptIdleTimeoutMs: Int = 3_000
+    ): Int = withContext(Dispatchers.IO) {
         coroutineScope {
-            ServerSocket(PORT).use { ss ->
+            ServerSocket().use { ss ->
                 ss.reuseAddress = true
+                ss.bind(InetSocketAddress(PORT))
                 ss.soTimeout = acceptIdleTimeoutMs
 
                 val startedAt = System.currentTimeMillis()
@@ -51,17 +52,24 @@ object WiFiDirectTcpBridge {
 
                         jobs += job
                     } catch (_: SocketTimeoutException) {
-                        P2pLog.d("SYNC", "GO accept idle timeout, closing accept loop")
-                        break
+                        if (jobs.isNotEmpty()) {
+                            P2pLog.d("SYNC", "GO accept idle timeout after clients, closing accept loop")
+                            break
+                        }
+                        P2pLog.d("SYNC", "GO accept idle timeout, still waiting for first client")
                     }
                 }
 
+                var completedClients = 0
+
                 jobs.forEach { job ->
                     runCatching { job.await() }
+                        .onSuccess { completedClients++ }
                         .onFailure { P2pLog.e("SYNC", "GO client handler failed", it) }
                 }
 
-                P2pLog.d("SYNC", "GO server window closed")
+                P2pLog.d("SYNC", "GO server window closed, accepted=${jobs.size}, completed=$completedClients")
+                completedClients
             }
         }
     }
