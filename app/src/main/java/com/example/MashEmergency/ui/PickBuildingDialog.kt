@@ -21,8 +21,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 data class PickedBuilding(
-    val lat: Double,
-    val lon: Double,
+    val lat: Double?,
+    val lon: Double?,
     val addressText: String
 )
 

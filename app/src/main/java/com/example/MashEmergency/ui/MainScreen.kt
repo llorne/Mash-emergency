@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.MashEmergency.data.AlertApiClient
 import com.example.MashEmergency.data.AlertResponseStore
+import com.example.MashEmergency.data.BuildingDirectoryStore
 import com.example.MashEmergency.domain.AddressDetails
 import com.example.MashEmergency.domain.AdminBuildingStats
 import com.example.MashEmergency.domain.AdminAlertStats
@@ -40,6 +41,7 @@ import com.example.MashEmergency.domain.AlertMessage
 import com.example.MashEmergency.domain.AlertResponseType
 import com.example.MashEmergency.domain.AlertSecurity
 import com.example.MashEmergency.domain.AlertType
+import com.example.MashEmergency.domain.BuildingDirectoryEntry
 import com.example.MashEmergency.domain.buildAdminBuildingStats
 import com.example.MashEmergency.domain.buildAdminAlertStats
 import com.example.MashEmergency.domain.buildAlertResponse
@@ -51,8 +53,10 @@ import com.example.MashEmergency.ui.AddressDetailsDialog
 import com.example.MashEmergency.ui.AdminAlertTypePanel
 import com.example.MashEmergency.ui.AdminStatsMapDialog
 import com.example.MashEmergency.ui.AdminTargetScopePanel
+import com.example.MashEmergency.ui.CachedBuildingDialog
 import com.example.MashEmergency.ui.NearbyHelpRequestsPanel
 import com.example.MashEmergency.ui.PickBuildingDialog
+import com.example.MashEmergency.ui.PickedBuilding
 import com.example.MashEmergency.ui.QuickResponsePanel
 import com.example.MashEmergency.ui.alertTargetScopes
 import com.example.MashEmergency.ui.toAlertTypeLabel
@@ -70,6 +74,7 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
     val scope = rememberCoroutineScope()
 
     val responseStore = remember { AlertResponseStore(context) }
+    val buildingDirectoryStore = remember { BuildingDirectoryStore(context) }
 
     var address by remember { mutableStateOf("") }
     var role by remember { mutableStateOf("user") }
@@ -79,6 +84,7 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
 
     var localStatus by remember { mutableStateOf("Готов") }
     var showPickDialog by remember { mutableStateOf(false) }
+    var showCachedBuildingDialog by remember { mutableStateOf(false) }
     var showAddressDetailsDialog by remember { mutableStateOf(false) }
     var lastShownAlertId by remember { mutableStateOf<String?>(null) }
     var activeAlert by remember { mutableStateOf<AlertMessage?>(null) }
@@ -90,6 +96,7 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
     var adminStatsLoading by remember { mutableStateOf(false) }
     var adminStats by remember { mutableStateOf<List<AdminAlertStats>>(emptyList()) }
     var adminBuildings by remember { mutableStateOf<List<AdminBuildingStats>>(emptyList()) }
+    var cachedBuildings by remember { mutableStateOf<List<BuildingDirectoryEntry>>(emptyList()) }
 
     val serviceStatus by MeshForegroundService.serviceStatus.collectAsState()
     val serviceTransferStatus by MeshForegroundService.latestTransferStatus.collectAsState()
@@ -157,6 +164,9 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         addressDetails = dataStoreHelper.getAddressDetails().first()
 
         responseStore.loadFromDisk()
+        cachedBuildings = withContext(Dispatchers.IO) {
+            buildingDirectoryStore.recent()
+        }
 
         if (!startMeshServiceIfPermitted()) {
             requestRuntimePerms()
@@ -177,6 +187,87 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         while (true) {
             delay(2000)
             responseRevision++
+        }
+    }
+
+    fun relayAlertLocally(alert: AlertMessage, reason: String) {
+        if (startMeshServiceIfPermitted()) {
+            MeshForegroundService.notifyLocalAlertAdded(context, alert)
+            localStatus = "Local mesh alert queued (${reason}): ${alert.messageId.take(8)}"
+        } else {
+            localStatus = "Local mesh alert not queued: permissions required"
+        }
+    }
+
+    fun submitAdminAlert(picked: PickedBuilding, source: String) {
+        val addressText = picked.addressText.trim()
+        if (addressText.isBlank()) {
+            localStatus = "Address is empty"
+            return
+        }
+
+        val customTypeLabel = if (selectedAdminAlertType == AlertType.OTHER) {
+            customAdminAlertTypeLabel.trim().ifBlank {
+                localStatus = "Укажите название типа тревоги"
+                return
+            }
+        } else {
+            null
+        }
+
+        val now = System.currentTimeMillis()
+        val hasCoordinates = picked.lat != null && picked.lon != null
+        val alertTypeLabel = selectedAdminAlertType.toAlertTypeLabel(customTypeLabel)
+        val alertLocal = AlertSecurity.seal(
+            alert = AlertMessage(
+                messageId = UUID.randomUUID().toString(),
+                timestampUtc = now,
+                type = "ALERT",
+                text = "Тревога: $alertTypeLabel",
+                address = addressText,
+                senderDeviceId = "device-${Build.MODEL}",
+                alertType = selectedAdminAlertType,
+                customTypeLabel = customTypeLabel,
+                lat = picked.lat,
+                lon = picked.lon,
+                buildingId = addressText,
+                targetExactBuilding = selectedTargetScope.exactBuilding || !hasCoordinates,
+                targetRadiusMeters = if (hasCoordinates) selectedTargetScope.radiusMeters else null,
+                updatedAtUtc = now
+            ),
+            authorId = "device-${Build.MODEL}"
+        )
+
+        localStatus = "Sending alert to server..."
+
+        scope.launch {
+            cachedBuildings = withContext(Dispatchers.IO) {
+                buildingDirectoryStore.upsert(
+                    BuildingDirectoryEntry(
+                        buildingId = addressText,
+                        displayName = addressText,
+                        lat = picked.lat,
+                        lon = picked.lon,
+                        updatedAtUtc = now,
+                        source = source
+                    )
+                )
+                buildingDirectoryStore.recent()
+            }
+
+            try {
+                val published = withContext(Dispatchers.IO) {
+                    api.publishAlert(alertLocal)
+                }
+
+                if (published != null) {
+                    localStatus = "Alert sent to server: ${published.messageId.take(8)}"
+                } else {
+                    relayAlertLocally(alertLocal, "server rejected")
+                }
+            } catch (e: Exception) {
+                relayAlertLocally(alertLocal, e.javaClass.simpleName)
+            }
         }
     }
 
@@ -208,55 +299,19 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
             geocoderKey = BuildConfig.YANDEX_GEOCODER_KEY,
             onDismiss = { showPickDialog = false },
             onConfirmed = { picked ->
-                val customTypeLabel = if (selectedAdminAlertType == AlertType.OTHER) {
-                    customAdminAlertTypeLabel.trim().ifBlank {
-                        localStatus = "Укажите название типа тревоги"
-                        return@PickBuildingDialog
-                    }
-                } else {
-                    null
-                }
                 showPickDialog = false
+                submitAdminAlert(picked, source = "map")
+            }
+        )
+    }
 
-                val fullAddress = "${picked.addressText} (lat=${picked.lat}, lon=${picked.lon})"
-                val alertTypeLabel = selectedAdminAlertType.toAlertTypeLabel(customTypeLabel)
-                val alertLocal = AlertSecurity.seal(
-                    alert = AlertMessage(
-                    messageId = UUID.randomUUID().toString(),
-                    timestampUtc = System.currentTimeMillis(),
-                    type = "ALERT",
-                    text = "Тревога: $alertTypeLabel",
-                    address = fullAddress,
-                    senderDeviceId = "device-${Build.MODEL}",
-                    alertType = selectedAdminAlertType,
-                    customTypeLabel = customTypeLabel,
-                    lat = picked.lat,
-                    lon = picked.lon,
-                    buildingId = picked.addressText,
-                    targetExactBuilding = selectedTargetScope.exactBuilding,
-                    targetRadiusMeters = selectedTargetScope.radiusMeters,
-                    updatedAtUtc = System.currentTimeMillis()
-                    ),
-                    authorId = "device-${Build.MODEL}"
-                )
-
-                localStatus = "Отправка тревоги на сервер..."
-
-                scope.launch {
-                    try {
-                        val published = withContext(Dispatchers.IO) {
-                            api.publishAlert(alertLocal)
-                        }
-
-                        localStatus = if (published != null) {
-                            "Тревога отправлена: ${published.messageId.take(8)}"
-                        } else {
-                            "Ошибка отправки тревоги на сервер"
-                        }
-                    } catch (e: Exception) {
-                        localStatus = "Сервер недоступен: ${e.javaClass.simpleName}"
-                    }
-                }
+    if (showCachedBuildingDialog) {
+        CachedBuildingDialog(
+            buildings = cachedBuildings,
+            onDismiss = { showCachedBuildingDialog = false },
+            onConfirmed = { picked ->
+                showCachedBuildingDialog = false
+                submitAdminAlert(picked, source = "offline")
             }
         )
     }
@@ -421,6 +476,21 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(if (adminStatsLoading) "Загрузка статистики..." else "Карта статистики")
+            }
+
+            OutlinedButton(
+                enabled = selectedAdminAlertType != AlertType.OTHER || customAdminAlertTypeLabel.trim().isNotBlank(),
+                onClick = {
+                    scope.launch {
+                        cachedBuildings = withContext(Dispatchers.IO) {
+                            buildingDirectoryStore.recent()
+                        }
+                        showCachedBuildingDialog = true
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Отправить тревогу оффлайн / из кэша")
             }
 
             Button(

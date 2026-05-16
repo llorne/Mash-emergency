@@ -22,6 +22,8 @@ import com.example.MashEmergency.data.AlertStore
 import com.example.MashEmergency.domain.AlertMessage
 import com.example.MashEmergency.domain.AlertSecurity
 import com.example.MashEmergency.domain.AlertTargeting
+import com.example.MashEmergency.domain.toAlertMessageDomain
+import com.example.MashEmergency.domain.toJsonObject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -33,6 +35,7 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 class MeshForegroundService : Service() {
 
@@ -167,6 +170,30 @@ class MeshForegroundService : Service() {
                 P2pLog.d("SERVICE", "onStartCommand ACTION_LOCAL_RESPONSE_ADDED id=$responseId")
                 if (::engine.isInitialized && responseId.isNotBlank()) {
                     engine.onLocalResponseAdded(responseId)
+                }
+            }
+
+            ACTION_LOCAL_ALERT_ADDED -> {
+                val alertJson = intent?.getStringExtra(EXTRA_ALERT_JSON).orEmpty()
+                P2pLog.d("SERVICE", "onStartCommand ACTION_LOCAL_ALERT_ADDED")
+
+                val alert = runCatching {
+                    JSONObject(alertJson).toAlertMessageDomain()
+                }.getOrElse { error ->
+                    P2pLog.e("SERVICE", "local alert decode failed", error)
+                    null
+                }
+
+                if (::engine.isInitialized && alert != null) {
+                    store.upsert(alert)
+                    engine.onSeedAlertsAdded(listOf(alert))
+                    serviceStatus.value = "Local alert ready for mesh: ${alert.messageId.take(8)}"
+                    updateNotification("Local alert: ${alert.messageId.take(8)}")
+                    P2pLog.d("SERVICE", "local alert stored id=${alert.messageId.take(8)}")
+                } else if (alert == null) {
+                    serviceStatus.value = "Local alert ignored: invalid payload"
+                } else {
+                    serviceStatus.value = "P2P engine is not ready yet"
                 }
             }
 
@@ -410,8 +437,10 @@ class MeshForegroundService : Service() {
         const val ACTION_MANUAL_RELAY_GROUP = "com.example.MashEmergency.action.MANUAL_RELAY_GROUP"
         const val ACTION_MANUAL_DISCONNECT = "com.example.MashEmergency.action.MANUAL_DISCONNECT"
         const val ACTION_LOCAL_RESPONSE_ADDED = "com.example.MashEmergency.action.LOCAL_RESPONSE_ADDED"
+        const val ACTION_LOCAL_ALERT_ADDED = "com.example.MashEmergency.action.LOCAL_ALERT_ADDED"
         const val EXTRA_PEER_ADDRESS = "peerAddress"
         const val EXTRA_RESPONSE_ID = "responseId"
+        const val EXTRA_ALERT_JSON = "alertJson"
 
         val latestAlertEvent = MutableSharedFlow<AlertMessage>(extraBufferCapacity = 1)
         val latestAlertState = MutableStateFlow<AlertMessage?>(null)
@@ -473,6 +502,14 @@ class MeshForegroundService : Service() {
             val intent = Intent(context, MeshForegroundService::class.java).apply {
                 action = ACTION_LOCAL_RESPONSE_ADDED
                 putExtra(EXTRA_RESPONSE_ID, responseId)
+            }
+            startServiceCompat(context, intent)
+        }
+
+        fun notifyLocalAlertAdded(context: Context, alert: AlertMessage) {
+            val intent = Intent(context, MeshForegroundService::class.java).apply {
+                action = ACTION_LOCAL_ALERT_ADDED
+                putExtra(EXTRA_ALERT_JSON, alert.toJsonObject().toString())
             }
             startServiceCompat(context, intent)
         }
