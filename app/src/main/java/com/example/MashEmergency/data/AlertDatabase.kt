@@ -8,7 +8,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 @Database(
     entities = [AlertEntity::class],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class AlertDatabase : RoomDatabase() {

@@ -20,6 +20,7 @@ import com.example.MashEmergency.data.AlertApiClient
 import com.example.MashEmergency.data.AlertResponseStore
 import com.example.MashEmergency.data.AlertStore
 import com.example.MashEmergency.domain.AlertMessage
+import com.example.MashEmergency.domain.AlertSecurity
 import com.example.MashEmergency.domain.AlertTargeting
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -222,19 +223,26 @@ class MeshForegroundService : Service() {
                     val newAlerts = withContext(Dispatchers.IO) { api.fetchAlerts(lastAfter) }
 
                     if (newAlerts.isNotEmpty()) {
-                        newAlerts.forEach { store.upsert(it) }
+                        val sealedAlerts = newAlerts.map { alert ->
+                            AlertSecurity.sealIfMissing(
+                                alert = alert,
+                                authorId = "server-relay-${Build.MODEL}"
+                            )
+                        }
+
+                        sealedAlerts.forEach { store.upsert(it) }
                         lastAfter = maxOf(lastAfter, newAlerts.maxOf { it.timestampUtc })
 
-                        val newlyStoredAlerts = newAlerts.filter { it.messageId !in beforeIds }
+                        val newlyStoredAlerts = sealedAlerts.filter { it.messageId !in beforeIds }
                         if (newlyStoredAlerts.isNotEmpty()) {
                             engine.onSeedAlertsAdded(newlyStoredAlerts)
                         }
 
-                        newAlerts.forEach { alert ->
+                        sealedAlerts.forEach { alert ->
                             logTargetMatch(alert, userLocation, "HTTP")
                         }
 
-                        val newest = newAlerts
+                        val newest = sealedAlerts
                             .filter { AlertTargeting.matches(it, userLocation) }
                             .maxByOrNull { it.timestampUtc }
                         if (newest != null) {

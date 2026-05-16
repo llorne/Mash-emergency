@@ -7,6 +7,7 @@ import com.example.MashEmergency.domain.AddressDetails
 import com.example.MashEmergency.domain.AlertMessage
 import com.example.MashEmergency.domain.AlertResponse
 import com.example.MashEmergency.domain.AlertResponseType
+import com.example.MashEmergency.domain.AlertSecurity
 import com.example.MashEmergency.domain.AlertType
 import org.json.JSONArray
 import org.json.JSONObject
@@ -65,7 +66,20 @@ class P2pSession(
     }
 
     private fun buildSnapshotPayload(): JSONObject {
-        val alerts = store.all()
+        val alerts = store.all().mapNotNull { alert ->
+            val trust = AlertSecurity.verify(alert)
+            when {
+                trust.trusted -> alert
+                alert.signature.isNullOrBlank() -> AlertSecurity.seal(alert, authorId = deviceId)
+                else -> {
+                    P2pLog.d(
+                        "SECURITY",
+                        "skip outgoing alert id=${alert.messageId.take(8)} reason=${trust.reason}"
+                    )
+                    null
+                }
+            }
+        }
         val responses = responseStore.all()
 
         return JSONObject()
@@ -81,7 +95,18 @@ class P2pSession(
 
         if (incomingAlerts.isNotEmpty()) {
             P2pLog.d("SESSION", "mergeIncomingPayload alerts=${incomingAlerts.size}")
-            incomingAlerts.forEach { store.upsert(it) }
+
+            incomingAlerts.forEach { alert ->
+                val trust = AlertSecurity.verify(alert)
+                if (trust.trusted) {
+                    store.upsert(alert)
+                } else {
+                    P2pLog.d(
+                        "SECURITY",
+                        "rejected p2p alert id=${alert.messageId.take(8)} reason=${trust.reason}"
+                    )
+                }
+            }
         }
 
         if (incomingResponses.isNotEmpty()) {
@@ -110,6 +135,12 @@ class P2pSession(
                 .put("targetRadiusMeters", a.targetRadiusMeters)
                 .put("targetAddressDetails", a.targetAddressDetails?.toJson())
                 .put("updatedAtUtc", a.updatedAtUtc)
+                .put("securityVersion", a.securityVersion)
+                .put("authorId", a.authorId)
+                .put("keyId", a.keyId)
+                .put("signedAtUtc", a.signedAtUtc)
+                .put("expiresAtUtc", a.expiresAtUtc)
+                .put("signature", a.signature)
 
             if (ENABLE_PACKET_LOGS) Log.d("P2P_JSON", json.toString(2))
             arr.put(json)
@@ -173,7 +204,13 @@ class P2pSession(
                     null
                 },
                 targetAddressDetails = o.optJSONObject("targetAddressDetails")?.toAddressDetails(),
-                updatedAtUtc = o.optLong("updatedAtUtc", timestampUtc)
+                updatedAtUtc = o.optLong("updatedAtUtc", timestampUtc),
+                securityVersion = o.optInt("securityVersion", 1),
+                authorId = o.optString("authorId", "").ifBlank { null },
+                keyId = o.optString("keyId", "").ifBlank { null },
+                signedAtUtc = if (o.has("signedAtUtc") && !o.isNull("signedAtUtc")) o.getLong("signedAtUtc") else null,
+                expiresAtUtc = if (o.has("expiresAtUtc") && !o.isNull("expiresAtUtc")) o.getLong("expiresAtUtc") else null,
+                signature = o.optString("signature", "").ifBlank { null }
             )
         }
 

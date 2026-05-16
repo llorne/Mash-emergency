@@ -25,7 +25,13 @@ data class AlertEntity(
     val targetFloor: String?,
     val targetApartment: String?,
     val targetComment: String?,
-    val updatedAtUtc: Long
+    val updatedAtUtc: Long,
+    val securityVersion: Int,
+    val authorId: String?,
+    val keyId: String?,
+    val signedAtUtc: Long?,
+    val expiresAtUtc: Long?,
+    val signature: String?
 ) {
     fun toDomain(): AlertMessage {
         return AlertMessage(
@@ -57,7 +63,13 @@ data class AlertEntity(
                     comment = targetComment.orEmpty()
                 )
             },
-            updatedAtUtc = updatedAtUtc
+            updatedAtUtc = updatedAtUtc,
+            securityVersion = securityVersion,
+            authorId = authorId,
+            keyId = keyId,
+            signedAtUtc = signedAtUtc,
+            expiresAtUtc = expiresAtUtc,
+            signature = signature
         )
     }
 
@@ -81,7 +93,13 @@ data class AlertEntity(
                 targetFloor = alert.targetAddressDetails?.floor,
                 targetApartment = alert.targetAddressDetails?.apartment,
                 targetComment = alert.targetAddressDetails?.comment,
-                updatedAtUtc = alert.updatedAtUtc
+                updatedAtUtc = alert.updatedAtUtc,
+                securityVersion = alert.securityVersion,
+                authorId = alert.authorId,
+                keyId = alert.keyId,
+                signedAtUtc = alert.signedAtUtc,
+                expiresAtUtc = alert.expiresAtUtc,
+                signature = alert.signature
             )
         }
     }

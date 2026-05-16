@@ -38,6 +38,7 @@ import com.example.MashEmergency.domain.AdminBuildingStats
 import com.example.MashEmergency.domain.AdminAlertStats
 import com.example.MashEmergency.domain.AlertMessage
 import com.example.MashEmergency.domain.AlertResponseType
+import com.example.MashEmergency.domain.AlertSecurity
 import com.example.MashEmergency.domain.AlertType
 import com.example.MashEmergency.domain.buildAdminBuildingStats
 import com.example.MashEmergency.domain.buildAdminAlertStats
@@ -219,7 +220,8 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
 
                 val fullAddress = "${picked.addressText} (lat=${picked.lat}, lon=${picked.lon})"
                 val alertTypeLabel = selectedAdminAlertType.toAlertTypeLabel(customTypeLabel)
-                val alertLocal = AlertMessage(
+                val alertLocal = AlertSecurity.seal(
+                    alert = AlertMessage(
                     messageId = UUID.randomUUID().toString(),
                     timestampUtc = System.currentTimeMillis(),
                     type = "ALERT",
@@ -234,6 +236,8 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                     targetExactBuilding = selectedTargetScope.exactBuilding,
                     targetRadiusMeters = selectedTargetScope.radiusMeters,
                     updatedAtUtc = System.currentTimeMillis()
+                    ),
+                    authorId = "device-${Build.MODEL}"
                 )
 
                 localStatus = "Отправка тревоги на сервер..."

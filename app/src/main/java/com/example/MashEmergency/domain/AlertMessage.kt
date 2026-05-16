@@ -16,5 +16,12 @@ data class AlertMessage(
     val targetExactBuilding: Boolean = false,
     val targetRadiusMeters: Double? = null,
     val targetAddressDetails: AddressDetails? = null,
-    val updatedAtUtc: Long = timestampUtc
+    val updatedAtUtc: Long = timestampUtc,
+
+    val securityVersion: Int = 1,
+    val authorId: String? = null,
+    val keyId: String? = null,
+    val signedAtUtc: Long? = null,
+    val expiresAtUtc: Long? = null,
+    val signature: String? = null
 )

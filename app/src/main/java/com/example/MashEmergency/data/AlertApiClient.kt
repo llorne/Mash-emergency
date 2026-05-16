@@ -33,6 +33,12 @@ class AlertApiClient(
             .put("targetRadiusMeters", alert.targetRadiusMeters)
             .put("targetAddressDetails", alert.targetAddressDetails?.toJson())
             .put("updatedAtUtc", alert.updatedAtUtc)
+            .put("securityVersion", alert.securityVersion)
+            .put("authorId", alert.authorId)
+            .put("keyId", alert.keyId)
+            .put("signedAtUtc", alert.signedAtUtc)
+            .put("expiresAtUtc", alert.expiresAtUtc)
+            .put("signature", alert.signature)
 
         val req = Request.Builder()
             .url("$baseUrl/alerts")
@@ -153,7 +159,13 @@ private fun JSONObject.toAlertMessage(): AlertMessage {
             null
         },
         targetAddressDetails = optJSONObject("targetAddressDetails")?.toAddressDetails(),
-        updatedAtUtc = optLong("updatedAtUtc", timestampUtc)
+        updatedAtUtc = optLong("updatedAtUtc", timestampUtc),
+        securityVersion = optInt("securityVersion", 1),
+        authorId = optString("authorId", "").ifBlank { null },
+        keyId = optString("keyId", "").ifBlank { null },
+        signedAtUtc = if (has("signedAtUtc") && !isNull("signedAtUtc")) getLong("signedAtUtc") else null,
+        expiresAtUtc = if (has("expiresAtUtc") && !isNull("expiresAtUtc")) getLong("expiresAtUtc") else null,
+        signature = optString("signature", "").ifBlank { null }
     )
 }
 

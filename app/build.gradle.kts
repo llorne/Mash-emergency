@@ -28,6 +28,10 @@ fun String.asBuildConfigString(): String {
 val yandexMapkitKey = configValue("YANDEX_MAPKIT_KEY").trim()
 val yandexGeocoderKey = configValue("YANDEX_GEOCODER_KEY").trim()
 val backendBaseUrl = configValue("BACKEND_BASE_URL", "http://10.0.2.2:8080").trim()
+val offlineAlertSigningSecret = configValue(
+    "OFFLINE_ALERT_SIGNING_SECRET",
+    "mash-emergency-debug-offline-signing-secret-change-before-release"
+).trim()
 
 android {
     namespace = "com.example.MashEmergency"
@@ -44,6 +48,7 @@ android {
         buildConfigField("String", "YANDEX_GEOCODER_KEY", yandexGeocoderKey.asBuildConfigString())
         buildConfigField("String", "YANDEX_MAPKIT_KEY", yandexMapkitKey.asBuildConfigString())
         buildConfigField("String", "BACKEND_BASE_URL", backendBaseUrl.asBuildConfigString())
+        buildConfigField("String", "OFFLINE_ALERT_SIGNING_SECRET", offlineAlertSigningSecret.asBuildConfigString())
 
     }
 
