@@ -135,8 +135,8 @@ fun AdminStatsMapDialog(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Text("Карта инцидентов", style = MaterialTheme.typography.titleSmall)
-                        Text("Подсвечено домов: ${buildings.size}")
+                        Text("Карта тревог", style = MaterialTheme.typography.titleSmall)
+                        Text("Домов с тревогами: ${buildings.size}")
                     }
                 }
 
@@ -178,7 +178,7 @@ fun AdminStatsMapDialog(
                         )
                     ) {
                         Text(
-                            text = "На сервере пока нет тревог с координатами.",
+                            text = "Пока нет тревог с адресом на карте.",
                             modifier = Modifier.padding(16.dp)
                         )
                     }
@@ -197,10 +197,10 @@ fun AdminStatsMapDialog(
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Text(
-                                text = "Выберите подсвеченный дом",
+                                text = "Выберите дом на карте",
                                 style = MaterialTheme.typography.titleMedium
                             )
-                            Text("Чем насыщеннее красная область, тем больше подтверждений по этому дому.")
+                            Text("Красный круг показывает, где больше ответов.")
                         }
                     }
                 } else {
@@ -240,8 +240,8 @@ private fun BuildingStatsCard(
                 style = MaterialTheme.typography.titleMedium
             )
             Text(building.address)
-            Text("Инцидентов: ${building.incidentCount}")
-            Text("Подтверждений: ${building.receivedDeviceCount}")
+            Text("Тревог: ${building.incidentCount}")
+            Text("Ответов: ${building.receivedDeviceCount}")
 
             Divider()
 
@@ -299,6 +299,6 @@ private fun AlertResponse.toMapStatsLine(): String {
         addressDetails.comment.takeIf { it.isNotBlank() }
     ).joinToString(", ").ifBlank { "адрес не уточнён" }
 
-    val messagePart = message.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
-    return "${deviceId.take(24)}$messagePart ($details)"
+    val messageText = message.ifBlank { responseType.toResponseLabel() }
+    return "$messageText ($details)"
 }

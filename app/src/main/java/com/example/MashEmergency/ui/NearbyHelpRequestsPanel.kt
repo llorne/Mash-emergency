@@ -51,5 +51,5 @@ private fun AlertResponse.toNearbyHelpLine(): String {
         ?.let { ": $it" }
         .orEmpty()
 
-    return "${deviceId.take(24)}$messagePart ($details)"
+    return "Нужна помощь$messagePart ($details)"
 }

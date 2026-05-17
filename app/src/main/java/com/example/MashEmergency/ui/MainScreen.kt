@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -20,7 +21,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
-import androidx.compose.material3.Divider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -41,19 +41,15 @@ import com.example.MashEmergency.data.AlertResponseStore
 import com.example.MashEmergency.data.BuildingDirectoryStore
 import com.example.MashEmergency.domain.AddressDetails
 import com.example.MashEmergency.domain.AdminBuildingStats
-import com.example.MashEmergency.domain.AdminAlertStats
 import com.example.MashEmergency.domain.AlertMessage
 import com.example.MashEmergency.domain.AlertResponseType
 import com.example.MashEmergency.domain.AlertSecurity
 import com.example.MashEmergency.domain.AlertType
 import com.example.MashEmergency.domain.BuildingDirectoryEntry
-import com.example.MashEmergency.domain.buildAdminBuildingStats
 import com.example.MashEmergency.domain.buildAdminAlertStats
+import com.example.MashEmergency.domain.buildAdminBuildingStats
 import com.example.MashEmergency.domain.buildAlertResponse
 import com.example.MashEmergency.p2p.MeshForegroundService
-import com.example.MashEmergency.p2p.P2pLog
-import com.example.MashEmergency.p2p.PeerUi
-import com.example.MashEmergency.p2p.TransferStatus
 import com.example.MashEmergency.ui.AddressDetailsDialog
 import com.example.MashEmergency.ui.AdminAlertTypePanel
 import com.example.MashEmergency.ui.AdminStatsMapDialog
@@ -99,14 +95,10 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
     var selectedTargetScope by remember { mutableStateOf(alertTargetScopes.first()) }
     var showAdminStatsDialog by remember { mutableStateOf(false) }
     var adminStatsLoading by remember { mutableStateOf(false) }
-    var adminStats by remember { mutableStateOf<List<AdminAlertStats>>(emptyList()) }
     var adminBuildings by remember { mutableStateOf<List<AdminBuildingStats>>(emptyList()) }
     var cachedBuildings by remember { mutableStateOf<List<BuildingDirectoryEntry>>(emptyList()) }
 
-    val serviceStatus by MeshForegroundService.serviceStatus.collectAsState()
-    val serviceTransferStatus by MeshForegroundService.latestTransferStatus.collectAsState()
     val latestAlertState by MeshForegroundService.latestAlertState.collectAsState()
-    val meshUiState by MeshForegroundService.meshUiState.collectAsState()
 
     fun requiredMeshPermissions(): List<String> {
         return buildList {
@@ -411,10 +403,6 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
 
                         responseStore.upsert(response)
                         MeshForegroundService.notifyLocalResponseAdded(context, response.responseId)
-                        P2pLog.d(
-                            "UI_RESPONSE",
-                            "saved id=${response.responseId.take(8)} alert=${response.alertId.take(8)} type=${response.responseType} existed=${existing != null} message=${response.message.take(40)}"
-                        )
                         responseRevision++
                         MeshForegroundService.stopAlarm(context)
                         activeAlert = null
@@ -465,8 +453,6 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
             Text("Уточнить адрес")
         }
 
-        Divider()
-
         if (isAdmin) {
             AdminAlertTypePanel(
                 selectedType = selectedAdminAlertType,
@@ -485,31 +471,34 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                 onClick = {
                     scope.launch {
                         adminStatsLoading = true
-                        localStatus = "Загрузка статистики..."
-
                         val result = withContext(Dispatchers.IO) {
                             runCatching {
                                 val alerts = api.fetchAlerts(after = 0L)
                                 val responses = api.fetchResponses()
-                                val stats = buildAdminAlertStats(alerts, responses)
-                                stats to buildAdminBuildingStats(stats)
+                                buildAdminBuildingStats(buildAdminAlertStats(alerts, responses))
                             }
                         }
-
                         adminStatsLoading = false
-                        result.onSuccess { (stats, buildings) ->
-                            adminStats = stats
+
+                        result.onSuccess { buildings ->
                             adminBuildings = buildings
                             showAdminStatsDialog = true
-                            localStatus = "Карта статистики: ${buildings.size} домов, ${stats.size} тревог"
-                        }.onFailure { e ->
-                            localStatus = "Ошибка загрузки статистики: ${e.javaClass.simpleName}"
+                        }.onFailure {
+                            Toast.makeText(context, "Не удалось открыть карту тревог", Toast.LENGTH_SHORT).show()
                         }
                     }
                 },
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(if (adminStatsLoading) "Загрузка статистики..." else "Карта статистики")
+                Text(if (adminStatsLoading) "Открываю карту..." else "Карта тревог")
+            }
+
+            Button(
+                enabled = selectedAdminAlertType != AlertType.OTHER || customAdminAlertTypeLabel.trim().isNotBlank(),
+                onClick = { showPickDialog = true },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Выбрать дом на карте")
             }
 
             OutlinedButton(
@@ -524,129 +513,37 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                 },
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Отправить тревогу оффлайн / из кэша")
-            }
-
-            Button(
-                enabled = selectedAdminAlertType != AlertType.OTHER || customAdminAlertTypeLabel.trim().isNotBlank(),
-                onClick = { showPickDialog = true },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Отправить тревогу (карта)")
-            }
-
-            OutlinedButton(
-                onClick = {
-                    scope.launch {
-                        localStatus = "Сброс тревог на сервере..."
-                        val ok = withContext(Dispatchers.IO) {
-                            runCatching { api.resetAlerts() }.getOrDefault(false)
-                        }
-                        localStatus = if (ok) {
-                            "Сервер очищен"
-                        } else {
-                            "Ошибка очистки (нет /alerts/reset?)"
-                        }
-                    }
-                },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Сбросить тревоги (сервер)")
-            }
-
-            Divider()
-        }
-
-        Card(Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text("Mesh-сервис", style = MaterialTheme.typography.titleMedium)
-                Text(serviceStatus)
-
-                OutlinedButton(
-                    onClick = { requestRuntimePerms() },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Запросить разрешения")
-                }
+                Text("Ввести адрес вручную")
             }
         }
 
-        Card(Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text("Wi-Fi Direct", style = MaterialTheme.typography.titleMedium)
-                Text("Статус: ${meshUiState.status}")
-                Text("Connected: ${meshUiState.connected}")
-                Text("Connecting: ${meshUiState.connecting}")
-                Text("GO: ${meshUiState.isGroupOwner}")
-                Text("Old automatic mesh: discover, connect, sync, disconnect")
-
-                OutlinedButton(
-                    onClick = { MeshForegroundService.discoverPeers(context) },
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = !meshUiState.connected && !meshUiState.connecting
+        if (!hasMeshPermissions() || !isIgnoringBatteryOptimizations()) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("Поиск устройств")
-                }
+                    Text("Чтобы связь работала в фоне", style = MaterialTheme.typography.titleMedium)
 
-                OutlinedButton(
-                    onClick = { MeshForegroundService.disconnectPeer(context) },
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = true
-                ) {
-                    Text("Сбросить Wi-Fi Direct")
-                }
-                OutlinedButton(
-                    onClick = { requestIgnoreBatteryOptimizations() },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        if (isIgnoringBatteryOptimizations()) {
-                            "Оптимизация батареи отключена"
-                        } else {
-                            "Отключить оптимизацию батареи"
-                        }
-                    )
-                }
-
-                Text("GO IP: ${meshUiState.groupOwnerAddress?.hostAddress ?: "—"}")
-                Text("Peer: ${meshUiState.connectedPeerName ?: "—"}")
-
-                Divider()
-
-                Text("Видимые устройства:")
-                if (meshUiState.peers.isEmpty()) {
-                    Text("— устройств не видно —")
-                } else {
-                    meshUiState.peers.forEach { peer: PeerUi ->
+                    if (!hasMeshPermissions()) {
                         Button(
-                            onClick = { MeshForegroundService.connectPeer(context, peer.address) },
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = !meshUiState.connected && !meshUiState.connecting
+                            onClick = { requestRuntimePerms() },
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Подключиться к ${peer.name}")
+                            Text("Разрешить связь рядом")
                         }
-                        Text("• ${peer.name} (${peer.address})")
+                    }
+
+                    if (!isIgnoringBatteryOptimizations()) {
+                        OutlinedButton(
+                            onClick = { requestIgnoreBatteryOptimizations() },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Разрешить работу в фоне")
+                        }
                     }
                 }
             }
-        }
-
-        serviceTransferStatus?.let { ts: TransferStatus ->
-            Divider()
-            Text("Сетевой статус", style = MaterialTheme.typography.titleMedium)
-            Text("Направление: ${if (ts.direction == "RECEIVED") "Получено" else "Отправлено"}")
-            Text("Соседний узел: ${ts.peerName}")
-            Text("Исходный senderDeviceId: ${ts.originalSenderId}")
-            Text("ID тревоги: ${ts.alertIdShort}")
-            Text("End-to-end задержка: ${ts.endToEndDelayMs} мс")
-            Text("Длительность Wi-Fi Direct sync: ${ts.syncDurationMs} мс")
-            Text("Сообщений в сессии: ${ts.transferredCount}")
         }
 
         val currentAlert = latestAlertState
@@ -657,25 +554,32 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
             responses.filter { it.responseType == AlertResponseType.NEED_HELP }
         }
 
-        if (currentAlert != null && !isAdmin) {
+        if (currentAlert != null) {
             NearbyHelpRequestsPanel(requests = helpRequests)
         }
 
         if (responses.isNotEmpty()) {
-            Divider()
-            Text("Ответы по текущей тревоге", style = MaterialTheme.typography.titleMedium)
-            responses.forEach { response ->
-                Text(
-                    "• ${response.responseType.name}: ${response.message.ifBlank { "без текста" }} | " +
-                            "подъезд ${response.addressDetails.entrance.ifBlank { "—" }}, " +
-                            "этаж ${response.addressDetails.floor.ifBlank { "—" }}, " +
-                            "кв. ${response.addressDetails.apartment.ifBlank { "—" }}"
-                )
+            Card(Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Ответы людей", style = MaterialTheme.typography.titleMedium)
+                    responses.forEach { response ->
+                        val addressLine = listOfNotNull(
+                            response.addressDetails.entrance.takeIf { it.isNotBlank() }?.let { "подъезд $it" },
+                            response.addressDetails.floor.takeIf { it.isNotBlank() }?.let { "этаж $it" },
+                            response.addressDetails.apartment.takeIf { it.isNotBlank() }?.let { "кв. $it" }
+                        ).joinToString(", ")
+                        val message = response.message.ifBlank { response.responseType.toResponseLabel() }
+                        Text(
+                            listOf(message, addressLine)
+                                .filter { it.isNotBlank() }
+                                .joinToString(" — ")
+                        )
+                    }
+                }
             }
         }
-
-        Divider()
-        Text("Локальный статус: $localStatus")
-        Text("Статус сервиса: $serviceStatus")
     }
 }

@@ -67,8 +67,6 @@ fun AdminAlertTypePanel(
                     )
                 )
             }
-
-            Text("Выбрано: ${selectedType.toAlertTypeLabel(customTypeLabel.trim().ifBlank { null })}")
         }
     }
 }
