@@ -1,8 +1,13 @@
 package com.example.MashEmergency
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -153,6 +158,35 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
         } else {
             localStatus = "Requesting mesh permissions"
             permLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    fun isIgnoringBatteryOptimizations(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        return pm.isIgnoringBatteryOptimizations(context.packageName)
+    }
+
+    fun requestIgnoreBatteryOptimizations() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || isIgnoringBatteryOptimizations()) {
+            localStatus = "Battery optimization already disabled"
+            return
+        }
+
+        val directIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+            data = Uri.parse("package:${context.packageName}")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+        runCatching {
+            context.startActivity(directIntent)
+            localStatus = "Confirm battery optimization exemption"
+        }.onFailure {
+            val fallbackIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(fallbackIntent) }
+            localStatus = "Open battery optimization settings"
         }
     }
 
@@ -567,6 +601,19 @@ fun MainScreen(dataStoreHelper: DataStoreHelper) {
                 ) {
                     Text("Сбросить Wi-Fi Direct")
                 }
+                OutlinedButton(
+                    onClick = { requestIgnoreBatteryOptimizations() },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        if (isIgnoringBatteryOptimizations()) {
+                            "Оптимизация батареи отключена"
+                        } else {
+                            "Отключить оптимизацию батареи"
+                        }
+                    )
+                }
+
                 Text("GO IP: ${meshUiState.groupOwnerAddress?.hostAddress ?: "—"}")
                 Text("Peer: ${meshUiState.connectedPeerName ?: "—"}")
 

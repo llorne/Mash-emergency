@@ -1,17 +1,21 @@
 package com.example.MashEmergency.p2p
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.example.MashEmergency.BuildConfig
 import com.example.MashEmergency.DataStoreHelper
@@ -52,6 +56,10 @@ class MeshForegroundService : Service() {
     private var lastAfter: Long = 0L
     private var pollingStarted = false
     private var responseSyncStarted = false
+    private var foregroundWatchdogStarted = false
+    private var lastWatchdogDiscoverAt = 0L
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -64,7 +72,8 @@ class MeshForegroundService : Service() {
         api = AlertApiClient(BuildConfig.BACKEND_BASE_URL)
 
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification("Mesh-сервис запущен"))
+        acquireReliabilityLocks("onCreate")
+        startMeshForeground("Mesh-сервис запущен")
 
         controller.register()
 
@@ -106,6 +115,7 @@ class MeshForegroundService : Service() {
             engine.start()
             startHttpPollingIfNeeded()
             startResponseSyncIfNeeded()
+            startForegroundWatchdogIfNeeded()
         }
     }
 
@@ -209,11 +219,120 @@ class MeshForegroundService : Service() {
         stopAlarm()
         engine.stop()
         controller.unregister()
+        releaseReliabilityLocks()
         serviceScope.cancel()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    @SuppressLint("WakelockTimeout")
+    private fun acquireReliabilityLocks(reason: String) {
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val wl = wakeLock ?: pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "$packageName:MeshWakeLock"
+            ).apply {
+                setReferenceCounted(false)
+                wakeLock = this
+            }
+
+            if (!wl.isHeld) {
+                wl.acquire()
+                P2pLog.d("SERVICE", "wakeLock acquired reason=$reason")
+            }
+        }.onFailure { error ->
+            P2pLog.e("SERVICE", "wakeLock acquire failed", error)
+        }
+
+        runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val lock = wifiLock ?: wm.createWifiLock(
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+                "$packageName:MeshWifiLock"
+            ).apply {
+                setReferenceCounted(false)
+                wifiLock = this
+            }
+
+            if (!lock.isHeld) {
+                lock.acquire()
+                P2pLog.d("SERVICE", "wifiLock acquired reason=$reason")
+            }
+        }.onFailure { error ->
+            P2pLog.e("SERVICE", "wifiLock acquire failed", error)
+        }
+    }
+
+    private fun releaseReliabilityLocks() {
+        runCatching {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+                P2pLog.d("SERVICE", "wifiLock released")
+            }
+        }
+        wifiLock = null
+
+        runCatching {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+                P2pLog.d("SERVICE", "wakeLock released")
+            }
+        }
+        wakeLock = null
+    }
+
+    private fun startMeshForeground(text: String) {
+        val notification = buildNotification(text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun startForegroundWatchdogIfNeeded() {
+        if (foregroundWatchdogStarted) return
+        foregroundWatchdogStarted = true
+
+        serviceScope.launch {
+            while (true) {
+                delay(WATCHDOG_INTERVAL_MS)
+                acquireReliabilityLocks("watchdog")
+
+                val state = controller.state.value
+                val mode = when {
+                    state.connected -> "connected"
+                    state.connecting -> "connecting"
+                    state.discovering -> "discovering"
+                    state.enabled -> "idle"
+                    else -> "wifi-direct-off"
+                }
+                val summary = "Mesh $mode, peers=${state.peers.size}, GO=${state.isGroupOwner}"
+                updateNotification(summary)
+                P2pLog.d("WATCHDOG", summary)
+
+                val now = System.currentTimeMillis()
+                if (
+                    ::engine.isInitialized &&
+                    state.enabled &&
+                    !state.connected &&
+                    !state.connecting &&
+                    !state.discovering &&
+                    now - lastWatchdogDiscoverAt >= WATCHDOG_DISCOVER_MS
+                ) {
+                    lastWatchdogDiscoverAt = now
+                    P2pLog.d("WATCHDOG", "idle service -> manualDiscover()")
+                    engine.manualDiscover()
+                }
+            }
+        }
+    }
 
     private fun hasInternetConnection(): Boolean {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -427,6 +546,8 @@ class MeshForegroundService : Service() {
     companion object {
         private const val CHANNEL_ID = "mesh_service_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val WATCHDOG_INTERVAL_MS = 30_000L
+        private const val WATCHDOG_DISCOVER_MS = 45_000L
 
         const val ACTION_START = "com.example.MashEmergency.action.START_MESH"
         const val ACTION_STOP = "com.example.MashEmergency.action.STOP_MESH"
